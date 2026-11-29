@@ -9,6 +9,7 @@ import {
   folderPaths,
   nonMdFilesInScope,
   readBaseInfo,
+  runBaseView,
   scanBaseView,
   scanFolderCsv,
   subfoldersOf,
@@ -52,6 +53,8 @@ class CsvExportPanel {
   private data: FolderCsvData = { columns: [], rows: [] };
   private selected = new Set<string>();
   private scanned = false;
+  /** An export of a base view is running; a second click waits for it instead. */
+  private exporting = false;
   private note = "";
   private outDir = "";
   private outStem = "export";
@@ -102,11 +105,11 @@ class CsvExportPanel {
   private renderBaseControls(root: HTMLElement): void {
     root.createDiv({
       cls: "bases-toolbox-fr-info",
-      text: "Pick a base — load it to choose a view and see what it covers. (For a base's exact live filtered results with formula columns, open it and run “Export active base results as CSV”.)",
+      text: "Pick a base, then load it to choose a view. Exporting runs that view, so the rows and formula columns match its table (the base opens in a tab for a moment while it does).",
     });
     root.createDiv({
       cls: "bases-toolbox-fr-info bases-toolbox-export-limits",
-      text: "Won't be exported: formula column values (blank — use the summary .md), grouping, and sorting. Filters beyond folder scope (status, comparisons, etc.) aren't evaluated, so rows are a superset. The summary .md lists them so you can rebuild them in a spreadsheet.",
+      text: "Won't be exported: grouping and sorting. The summary .md lists them, along with the filters and formulas, so you can rebuild them in a spreadsheet.",
     });
     new Setting(root)
       .setName("Base")
@@ -182,14 +185,38 @@ class CsvExportPanel {
   }
 
   private async exportBaseView(): Promise<void> {
-    const { data, folders, approximate } = await scanBaseView(this.plugin, this.basePath, this.viewIndex);
-    this.data = data;
-    this.selected = new Set(data.columns);
-    this.note = approximate
-      ? "This view has filters beyond folder scope — the export is a best-effort superset of the notes in its folders."
-      : folders.length
-        ? `Scoped to: ${folders.join(", ")}.`
-        : "Whole-vault base.";
+    // Two runs at once would each open a tab and could leave one behind.
+    if (this.exporting) return;
+    this.exporting = true;
+    try {
+      await this.exportBaseViewNow();
+    } finally {
+      this.exporting = false;
+    }
+  }
+
+  private async exportBaseViewNow(): Promise<void> {
+    const viewName = this.baseInfo?.views[this.viewIndex]?.name;
+    // Bases opens a view by name, so with two views of the same name it can't
+    // be sure which one runs: read the file instead.
+    const uniqueName = !!viewName && this.baseInfo?.views.filter((v) => v.name === viewName).length === 1;
+    const live = uniqueName ? await runBaseView(this.plugin, this.basePath, viewName) : null;
+    if (live) {
+      this.data = live;
+      this.note = "Exact rows from this view, with formula columns filled in.";
+    } else {
+      // Couldn't run the view (Obsidian internals changed?): read the file instead.
+      const { data, folders, approximate } = await scanBaseView(this.plugin, this.basePath, this.viewIndex);
+      this.data = data;
+      this.note =
+        "Couldn't run this view, so this was read from the .base file and formula columns are blank. " +
+        (approximate
+          ? "This view has filters beyond folder scope, so the export is a best-effort superset of the notes in its folders."
+          : folders.length
+            ? `Scoped to: ${folders.join(", ")}.`
+            : "Whole-vault base.");
+    }
+    this.selected = new Set(this.data.columns);
     const slash = this.basePath.lastIndexOf("/");
     this.outDir = slash === -1 ? "" : this.basePath.slice(0, slash + 1);
     const stem = this.basePath.slice(slash + 1).replace(/\.base$/, "");

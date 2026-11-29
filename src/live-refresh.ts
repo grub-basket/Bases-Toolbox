@@ -35,6 +35,14 @@ const MAX_FOLDERS_PER_CHECK = 500;
  */
 const unresolvable = new Set<string>();
 
+/**
+ * Paths a check couldn't confirm (a stat or folder read failed), with when
+ * that was first seen. Removed only if still missing at least MIN_GONE_MS
+ * later, so a brief hiccup on the share never makes Obsidian drop notes.
+ */
+const pendingGone = new Map<string, number>();
+const MIN_GONE_MS = 5000;
+
 /** Set on unload, so a check still running or about to run stops. */
 let unloaded = false;
 
@@ -48,7 +56,8 @@ interface Adapter {
   fsPromises?: { readdir?: (path: string) => Promise<string[]> };
 }
 
-type Listing = { files: string[]; folders: string[] };
+/** `unknown`: names the folder holds that couldn't be read; they count as present. */
+type Listing = { files: string[]; folders: string[]; unknown?: string[] };
 
 /**
  * A folder's files and subfolders. Obsidian's own listing fails for the whole
@@ -63,15 +72,17 @@ async function listFolder(adapter: Adapter, folder: string): Promise<Listing> {
     const readdir = adapter.fsPromises?.readdir;
     if (typeof readdir !== "function" || typeof adapter.getFullPath !== "function") throw err;
     const names = await readdir.call(adapter.fsPromises, adapter.getFullPath(folder));
-    const listing: Listing = { files: [], folders: [] };
+    const listing: Listing = { files: [], folders: [], unknown: [] };
     for (const raw of names) {
       // Obsidian keys files by their NFC form; a share written from a Mac can
       // store names decomposed, which would look like a second, different file.
-      const name = raw.normalize("NFC");
+      // Obsidian also turns no-break spaces into plain ones in vault paths.
+      const name = raw.normalize("NFC").replace(/[\u00A0\u202F]/g, " ");
       const path = folder === "" ? name : `${folder}/${name}`;
       const st = await adapter.stat(path).catch(() => null);
       if (st?.type === "folder") listing.folders.push(path);
       else if (st?.type === "file") listing.files.push(path);
+      else listing.unknown?.push(path); // a timeout or I/O error isn't "gone"
     }
     return listing;
   }
@@ -182,7 +193,10 @@ async function runCheck(plugin: BasesToolboxPlugin): Promise<CheckResult> {
   if (typeof adapter.update !== "function") return result;
   {
     const scope = await collectScope(plugin);
-    if (!scope.flat.size && !scope.deep.size && !scope.baseFiles.size) return result;
+    if (!scope.flat.size && !scope.deep.size && !scope.baseFiles.size) {
+      pendingGone.clear();
+      return result;
+    }
     result.ran = true;
     const vault = plugin.app.vault;
 
@@ -190,15 +204,41 @@ async function runCheck(plugin: BasesToolboxPlugin): Promise<CheckResult> {
     const filesToStat = new Set<string>(scope.baseFiles);
     const visited = new Set<string>();
 
+    const known = (path: string) => vault.getAbstractFileByPath(path === "" ? "/" : path);
+    const knownFolder = (path: string): TFolder | null => {
+      const f = path === "" ? vault.getRoot() : known(path);
+      return f instanceof TFolder ? f : null;
+    };
+    /** Missing from a folder this check read successfully: removed at once. */
+    const removed = new Set<string>();
+    /** Missing only because a stat or a folder read failed: needs a second look. */
+    const doubtful = new Set<string>();
+
+    /** True when `folder`'s parent can be read and no longer holds it. */
+    const goneFromParent = async (folder: string): Promise<boolean> => {
+      if (folder === "") return false;
+      try {
+        const parent = await listFolder(adapter, parentOf(folder));
+        return (
+          !parent.folders.includes(folder) &&
+          !parent.files.includes(folder) &&
+          !(parent.unknown ?? []).includes(folder)
+        );
+      } catch {
+        return false; // can't tell, so assume it's still there
+      }
+    };
+
     const visitFolder = async (folder: string, deep: boolean, depth = 0): Promise<void> => {
       const key = `${deep ? "d" : "f"}:${folder}`;
-      if (visited.has(key) || isHidden(folder)) return;
+      if (unloaded || visited.has(key) || isHidden(folder)) return;
+      // Only folders Obsidian itself lists. That skips a filter folder that
+      // doesn't exist, one spelled in a different case, and links to other
+      // folders, whose contents Obsidian would otherwise list a second time.
+      const vaultFolder = knownFolder(folder);
+      if (!vaultFolder) return;
       // Listing stats every entry too, so the file cap covers it.
-      if (filesToStat.size >= MAX_FILES_PER_CHECK) {
-        result.capped = true;
-        return;
-      }
-      if (visited.size >= MAX_FOLDERS_PER_CHECK) {
+      if (filesToStat.size >= MAX_FILES_PER_CHECK || visited.size >= MAX_FOLDERS_PER_CHECK) {
         result.capped = true;
         return;
       }
@@ -207,9 +247,7 @@ async function runCheck(plugin: BasesToolboxPlugin): Promise<CheckResult> {
       try {
         listing = await listFolder(adapter, folder);
       } catch {
-        // Unreadable. Only a folder that's really gone should be dropped.
-        const exists = await adapter.exists(folder === "" ? "/" : folder).catch(() => true);
-        if (!exists && vault.getAbstractFileByPath(folder)) toReread.add(folder);
+        if (await goneFromParent(folder)) doubtful.add(folder);
         return;
       }
       const filesOnDisk = new Set<string>();
@@ -219,20 +257,31 @@ async function runCheck(plugin: BasesToolboxPlugin): Promise<CheckResult> {
         filesToStat.add(path);
       }
       const foldersOnDisk = new Set(listing.folders);
-      // A file or subfolder Obsidian still lists here but that's gone from disk.
-      const vaultFolder = vault.getAbstractFileByPath(folder === "" ? "/" : folder);
-      if (vaultFolder instanceof TFolder) {
-        for (const child of vaultFolder.children) {
-          if (child instanceof TFile && !filesOnDisk.has(child.path)) toReread.add(child.path);
-          if (child instanceof TFolder && !foldersOnDisk.has(child.path)) toReread.add(child.path);
-        }
+      const unreadable = new Set(listing.unknown ?? []);
+      for (const child of vaultFolder.children) {
+        if (unreadable.has(child.path)) continue;
+        if (child instanceof TFile && !filesOnDisk.has(child.path)) removed.add(child.path);
+        if (child instanceof TFolder && !foldersOnDisk.has(child.path)) removed.add(child.path);
       }
       for (const sub of listing.folders) {
         if (isHidden(sub)) continue;
-        if (!vault.getAbstractFileByPath(sub)) toReread.add(sub); // a new folder
-        if (deep && depth < MAX_DEPTH) await visitFolder(sub, true, depth + 1);
+        // A new folder: re-reading it adds everything inside it too.
+        if (!known(sub)) toReread.add(sub);
+        else if (deep && depth < MAX_DEPTH) await visitFolder(sub, true, depth + 1);
       }
     };
+
+    // A disconnected share looks like every folder vanished. Do nothing at all
+    // unless the vault's own top folder can be read.
+    const vaultReachable = async (): Promise<boolean> =>
+      listFolder(adapter, "").then(
+        () => true,
+        () => false
+      );
+    if (!(await vaultReachable())) {
+      pendingGone.clear(); // the next two looks must both happen with the vault up
+      return result;
+    }
 
     for (const folder of scope.deep) await visitFolder(folder, true);
     for (const folder of scope.flat) await visitFolder(folder, false);
@@ -247,28 +296,57 @@ async function runCheck(plugin: BasesToolboxPlugin): Promise<CheckResult> {
         paths.slice(i, i + STAT_BATCH).map(async (path) => {
           const st = await adapter.stat(path).catch(() => null);
           result.checked++;
-          const known = vault.getAbstractFileByPath(path);
+          const file = known(path);
           if (!st) {
-            if (known) toReread.add(path);
+            if (file) doubtful.add(path);
             return;
           }
-          if (!(known instanceof TFile) || known.stat.mtime !== st.mtime || known.stat.size !== st.size) {
+          if (!(file instanceof TFile) || file.stat.mtime !== st.mtime || file.stat.size !== st.size) {
             toReread.add(path);
           }
         })
       );
     }
 
+    // Removals the folder listing proves go first, so a renamed note or folder
+    // never shows under both names. Doubtful ones need a second look at least
+    // MIN_GONE_MS later, with the vault still reachable.
+    const now = Date.now();
+    const confirmed: string[] = [];
+    for (const p of doubtful) {
+      const first = pendingGone.get(p);
+      if (first === undefined) pendingGone.set(p, now);
+      else if (now - first >= MIN_GONE_MS) confirmed.push(p);
+    }
+    for (const p of [...pendingGone.keys()]) if (!doubtful.has(p)) pendingGone.delete(p);
+    const removals = [...removed];
+    if (confirmed.length && (await vaultReachable())) removals.push(...confirmed);
+    for (const path of removals) {
+      if (unloaded) break;
+      try {
+        await adapter.update(path);
+        result.updated++;
+        pendingGone.delete(path);
+      } catch {
+        /* keep going */
+      }
+    }
+
     // Parents first, so a new folder exists before the files inside it.
     for (const path of [...toReread].sort((a, b) => a.length - b.length)) {
       try {
         if (unloaded) break;
-        const wasKnown = !!vault.getAbstractFileByPath(path);
-        if (!wasKnown && unresolvable.has(path)) continue;
+        const wasKnown = !!known(path);
+        if (!wasKnown) {
+          if (unresolvable.has(path)) continue;
+          // Only add things inside a folder Obsidian already lists.
+          if (!knownFolder(parentOf(path))) continue;
+        }
         await adapter.update(path);
         result.updated++;
+        pendingGone.delete(path);
         // Asked to add it and it's still missing, yet it's on disk.
-        if (!wasKnown && !vault.getAbstractFileByPath(path) && (await adapter.exists(path).catch(() => false))) {
+        if (!wasKnown && !known(path) && (await adapter.exists(path).catch(() => false))) {
           unresolvable.add(path);
         } else {
           unresolvable.delete(path);
@@ -288,6 +366,7 @@ export function installLiveRefresh(plugin: BasesToolboxPlugin): void {
 
   unloaded = false;
   unresolvable.clear();
+  pendingGone.clear();
   const runQuietly = async (): Promise<void> => {
     if (unloaded || !plugin.settings.liveRefresh) return;
     const r = await checkOpenBasesForChanges(plugin);

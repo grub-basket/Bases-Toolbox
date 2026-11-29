@@ -175,12 +175,13 @@ fields may contain newlines.
 - **From a base**: pick any `.base` file (no need to open it) and **load** it —
   you see its base-level filters, choose **which view** to export (bases can have
   several, each with its own filters and columns), and see that view's filters
-  and column order before exporting. It resolves the built-in `file.*` columns
-  (name, path, folder, ext, size, ctime, mtime, tags) plus your frontmatter
-  properties. This tab reads the `.base` file without running it, so formula
-  columns and link lists come out blank, and a view with filters beyond folder
-  scope is flagged as a best-effort superset. The **Export active base results
-  as CSV** command fills those columns in. A **"Write readable summary (.md)"** button emits a
+  and column order before exporting. **Export this view** runs that view, so
+  you get exactly the rows its table shows, after all its filters, and every
+  column as the table shows it, formulas and backlinks included. The base opens
+  in a tab for a moment while it runs, then you're returned to where you were.
+  If the view can't be run, it falls back to reading the `.base` file: formula
+  columns are then blank, and a view with filters beyond folder scope gives a
+  best-effort superset. It says which happened. A **"Write readable summary (.md)"** button emits a
   plain-language note of the base's filters, formulas, sort, and grouping — the
   things a flat CSV can't hold — so you can rebuild them in your spreadsheet.
   The exporter lists these limitations inline.
@@ -281,6 +282,15 @@ notes.
 
 The command **Check open bases for changes on disk** does one check straight
 away and says how many files it picked up. Live refresh works on desktop only.
+
+It's careful with shared drives. It only looks inside folders Obsidian already
+lists, so a folder shortcut or a filter folder spelled in a different case
+can't make notes appear twice. If the drive stops answering (sleep, Wi-Fi), it
+does nothing until the drive is back. A note that a folder listing shows is
+gone is removed straight away. One that only failed to read is removed only if
+it's still missing at least 5 seconds later, so a brief hiccup never hides
+notes.
+
 It checks up to 5,000 files at a time, so a base over a larger folder may
 still miss some changes. Leave it off if other people's changes already show
 up on their own.

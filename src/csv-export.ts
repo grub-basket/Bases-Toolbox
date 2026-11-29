@@ -61,13 +61,9 @@ export async function exportBaseCsv(plugin: BasesToolboxPlugin): Promise<void> {
     const fm = (cache?.frontmatter ?? {}) as Record<string, unknown>;
     const entry = results.get(file);
     const cells = order.map((k) => {
-      if (k.startsWith("formula.") || (k.startsWith("file.") && !RESOLVED_FILE_KEYS.has(k))) {
-        // Computed by Bases' live engine, exactly as the table shows it.
-        const value = readEntryValue(entry, k);
-        if (value === undefined) unreadable++;
-        return toCsvCell(value ?? "");
-      }
-      return toCsvCell(resolveBaseCell(file, fm, cache, k));
+      const value = liveCellValue(file, fm, cache, entry, k);
+      if (value === undefined) unreadable++;
+      return toCsvCell(value ?? "");
     });
     lines.push(cells.join(","));
   }
@@ -235,6 +231,125 @@ const RESOLVED_FILE_KEYS = new Set([
   "file.mtime",
   "file.tags",
 ]);
+
+/**
+ * One cell of a live base view, as the table shows it: formulas and computed
+ * file.* columns come from Bases' own results entry, everything else from the
+ * note. `undefined` means the entry can't compute values (internals changed).
+ */
+function liveCellValue(
+  file: TFile,
+  fm: Record<string, unknown>,
+  cache: CachedMetadata | null,
+  entry: unknown,
+  key: string
+): unknown {
+  if (key.startsWith("formula.") || (key.startsWith("file.") && !RESOLVED_FILE_KEYS.has(key))) {
+    return readEntryValue(entry, key);
+  }
+  return resolveBaseCell(file, fm, cache, key);
+}
+
+interface LiveBaseController {
+  results?: unknown;
+  viewName?: unknown;
+  /** True while the view's first search runs. */
+  initialScan?: unknown;
+  getViewConfig?: () => { order?: unknown } | undefined;
+  /** The table's own header cells: the columns shown when the file lists none. */
+  view?: { header?: { cells?: { prop?: unknown }[] } };
+}
+
+/** A base view's columns: its saved order, else the table's header cells. */
+function liveColumns(controller: LiveBaseController): string[] {
+  const order = controller.getViewConfig?.()?.order;
+  if (Array.isArray(order) && order.length && order.every((k) => typeof k === "string")) {
+    return order as string[];
+  }
+  const cells = controller.view?.header?.cells;
+  if (Array.isArray(cells)) {
+    return cells.map((c) => (typeof c?.prop === "string" ? c.prop : "")).filter((p) => p.length > 0);
+  }
+  return [];
+}
+
+/**
+ * Runs one view of a base and reads its rows, with every column as the table
+ * shows it: formulas evaluated and every filter applied. Bases only runs a
+ * view's search in the tab in front, so this opens the base in a new tab,
+ * reads it, closes it and returns to the tab you were in. Null when anything
+ * doesn't look as expected, so the caller can fall back to reading the file.
+ */
+export async function runBaseView(
+  plugin: BasesToolboxPlugin,
+  basePath: string,
+  viewName: string
+): Promise<FolderCsvData | null> {
+  const app = plugin.app;
+  if (!(app.vault.getAbstractFileByPath(basePath) instanceof TFile)) return null;
+  const previous = app.workspace.getMostRecentLeaf();
+  const leaf = app.workspace.getLeaf("tab");
+  try {
+    await leaf.setViewState({
+      type: "bases",
+      state: { file: basePath, viewName },
+      active: true,
+    });
+    const controller = (leaf.view as unknown as { controller?: LiveBaseController }).controller;
+    if (!controller || controller.viewName !== viewName) return null;
+    // Bases sets `initialScan` to false once the view's search has finished,
+    // which is the only way to tell an empty view from an unfinished one.
+    // Without that flag (a future Obsidian), wait for a steady, non-zero count.
+    const hasFlag = typeof controller.initialScan === "boolean";
+    const sizeNow = (): number => (controller.results instanceof Map ? controller.results.size : -1);
+    let last = -2;
+    let steady = 0;
+    let finished = false;
+    for (let waited = 0; waited < 5000 && !finished; waited += 100) {
+      await new Promise((r) => window.setTimeout(r, 100));
+      const size = sizeNow();
+      steady = size === last && size >= 0 ? steady + 1 : 0;
+      last = size;
+      finished = hasFlag ? controller.initialScan === false && steady >= 2 : size > 0 && steady >= 4;
+    }
+    const results = controller.results;
+    if (!finished || !(results instanceof Map)) return null;
+    const dataCols: string[] = [];
+    const headers: string[] = [];
+    for (const key of liveColumns(controller)) {
+      const header = key.replace(/^note\./, "");
+      // file.name is the CSV's own first column; a repeated column adds nothing.
+      if (key === "file.name" || headers.includes(header)) continue;
+      dataCols.push(key);
+      headers.push(header);
+    }
+    const rows: FolderCsvData["rows"] = [];
+    for (const [file, entry] of results as Map<unknown, unknown>) {
+      if (!(file instanceof TFile)) continue;
+      const cache = app.metadataCache.getFileCache(file);
+      const fm = (cache?.frontmatter ?? {}) as Record<string, unknown>;
+      const rowFm: Record<string, unknown> = {};
+      for (let i = 0; i < dataCols.length; i++) {
+        const value = liveCellValue(file, fm, cache, entry, dataCols[i]);
+        if (value === undefined) return null; // can't compute: use the file-reading path
+        rowFm[headers[i]] = value ?? "";
+      }
+      rows.push({ name: file.basename, fm: rowFm });
+    }
+    return { columns: headers, rows };
+  } catch {
+    return null;
+  } finally {
+    if (previous && previous !== leaf) {
+      let stillOpen = false;
+      app.workspace.iterateAllLeaves((l) => {
+        if (l === previous) stillOpen = true;
+      });
+      if (stillOpen) app.workspace.setActiveLeaf(previous, { focus: true });
+    }
+    leaf.detach();
+  }
+}
 
 /** Resolves one base "order" key to a cell value for a file. Computed columns
  * (formulas, link lists) that need Bases' live engine come back blank. */

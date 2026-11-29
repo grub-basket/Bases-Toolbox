@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Bases Toolbox, newest first.
 
+## 0.1.76
+- **Export to CSV → From a base fills in formula columns and gives the exact rows.** Exporting a view now runs it, so every column comes out as its table shows it, formulas and backlinks included, and only the notes the view's filters let through are exported. It used to leave formula columns blank and, for views that filter on more than folders, export every note in those folders. The base opens in a tab for a moment while this happens, then you're returned to where you were.
+
+- **Live refresh is safer on shared drives.** A folder shortcut (symlink or junction) inside a folder a base filters on, or a filter folder spelled in a different case, could make Obsidian list the same notes twice. A drive that stopped answering could make Obsidian drop the notes behind open bases until a restart. Live refresh now only looks inside folders Obsidian already lists, does nothing while the vault can't be read, and removes a note at once only when the folder listing shows it's gone; a note that merely failed to read must still be missing at least 5 seconds later. A renamed note or folder never shows under both names.
+
 ## 0.1.75
 - **Live refresh for shared vaults.** When several people use one vault on a network drive or a synced folder, Obsidian often misses the others' edits until a restart, because its file watcher doesn't fire there. A new setting, **Live refresh** (off by default, desktop only), checks the folders behind your open bases every few seconds and has Obsidian re-read anything that changed, so edits, new notes and removed notes show up without restarting. A new command, **Check open bases for changes on disk**, does one check on demand.
 
