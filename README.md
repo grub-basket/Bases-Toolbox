@@ -6,12 +6,18 @@ table rows by rules, import and export CSV files, and fix values that don't
 match their type. Every change a tool makes to your notes is recorded in
 History, where you can undo it.
 
+![A reading list base in Obsidian. Rows are tinted by status: blue for books being read, green for finished, red for abandoned, and the rating cell is highlighted yellow for five-star books. The conditional formatting panel on the right lists the rules that produce these colors.](docs/images/conditional-formatting.png)
+
+The screenshots in this README use a made-up reading list and plant tracker.
+
 ## Getting started
 
 Open any tool from the **launcher**, the wrench icon in the left ribbon. It
 groups the tools by what they act on and tags each one with how far it
 reaches. The tools that rewrite many notes at once are at the bottom, under
 "Many notes at once". The default settings are safe to start with.
+
+![The launcher in the left sidebar, next to an open base. It has a search box, a Favorites section, and a "This base" section listing tools such as Bulk edit base results and Toggle base filters, each tagged with what it can change, for example "Open base".](docs/images/launcher.png)
 
 ### Common tasks
 
@@ -362,6 +368,8 @@ expanded — every distinct value with usage counts. Built straight from the
 metadata cache, so it never forgets a property the way the Bases filter menu
 can. Each property and value has a shortcut into find & replace.
 
+![The property index in the right sidebar, in the dark theme. Each property shows its type and how many notes use it. The "genre" property is expanded to list its values, such as Fantasy (3 notes) and Nature (2 notes), each with buttons to open, edit, copy or delete it.](docs/images/property-index-dark.png)
+
 ### Bases built-in properties (and Obsidian's forgetful picker)
 
 Obsidian's Bases property menu sometimes drops the built-in `file.*`
@@ -532,7 +540,8 @@ Read-only.
 ### Open a grid with GridSense
 
 Command: **New grid (GridSense)**. Opens an editable, spreadsheet-style grid
-over a folder's notes, using the separate GridSense plugin. If GridSense isn't
+over a folder's notes, using the separate
+[GridSense](https://github.com/grub-basket/GridSense) plugin. If GridSense isn't
 installed or is turned off, it says so. Nothing else in Bases Toolbox needs
 GridSense.
 
@@ -560,6 +569,18 @@ formulas and inline rendering. A full formula *builder* is out of scope here —
 those tools do it well.
 
 ## Credits & related plugins
+
+### By the same author
+
+- **[GridSense](https://github.com/grub-basket/GridSense)** — opens a folder
+  of notes as an editable, spreadsheet-style grid of their properties, with
+  multi-cell selection, fill down and right, copy and paste to and from real
+  spreadsheets, and keyboard-first editing. It's a separate plugin in the
+  community store; Bases Toolbox can open a grid with it (see
+  [Open a grid with GridSense](#open-a-grid-with-gridsense)), and saved
+  property orders move between the two.
+
+### Other community plugins
 
 Parts of this plugin overlap with — and were inspired by — existing
 community work. Credit where due, and if one of these fits your workflow
