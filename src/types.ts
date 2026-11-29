@@ -225,6 +225,10 @@ export interface BasesToolboxSettings {
   propertyOrderUnlisted: import("./property-order").UnlistedMode;
   /** Last vault path "Export property orders" wrote to. */
   propertyOrderExportPath: string;
+  /** Check the folders behind open bases for changes on disk, on a timer. */
+  liveRefresh: boolean;
+  /** Seconds between live-refresh checks. */
+  liveRefreshSeconds: number;
 }
 
 export const DEFAULT_SETTINGS: BasesToolboxSettings = {
@@ -266,6 +270,8 @@ export const DEFAULT_SETTINGS: BasesToolboxSettings = {
   propertyOrders: [],
   propertyOrderUnlisted: "after",
   propertyOrderExportPath: "property-orders.json",
+  liveRefresh: false,
+  liveRefreshSeconds: 10,
 };
 
 /** A filter condition removed from a .base file, kept so it can be re-enabled. */

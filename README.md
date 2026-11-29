@@ -30,6 +30,7 @@ base is open.
 | Fix values stored in the wrong format (dates, numbers…) | Format doctor | Whole vault |
 | Keep a formula's result as a real property | Sync formula into property | Open base |
 | Set the order properties appear in inside my notes | Reorder properties in notes | Open base view, whole base, or whole vault |
+| See coworkers' changes to a shared vault without restarting | Live refresh (setting), or Check open bases for changes on disk | Open bases |
 | Keep a copy of my tables outside Obsidian | Export to CSV, following "Before you lose access to Obsidian" | Open base, or a base or folder you pick |
 | Undo something | The **Undo** button on the "updated N files" notice, or History | Whatever the change touched |
 
@@ -252,6 +253,31 @@ then **Merge all visible groups** clears a whole scan at once. When no copy
 deserves to survive, **Merge all N into a new note** combines the ticked notes
 into a new one. Every merge, including bulk ones, can be reverted from
 History.
+
+### Live refresh for shared vaults
+
+Settings toggle: **Live refresh**, off by default. Use it when several people
+work in one vault on a network drive or a synced folder, and one person's edits
+only show for the others after they restart Obsidian. That happens because
+Obsidian learns about changed files from the operating system's file watcher,
+and on network drives the watcher often never fires.
+
+With live refresh on, Bases Toolbox checks the folders behind every open base
+every few seconds (5, 10, 30 or 60, your choice). That covers base tabs,
+embedded bases and canvas cards. It looks at the notes each base shows, notes
+that were removed, and the `.base` file itself. It finds a coworker's new notes
+in folders the base already shows notes from, and in any folder its filters
+name with `file.inFolder(...)`, including subfolders.
+For anything that changed on disk it asks Obsidian to re-read the file, and
+the base updates on its own. It also checks as soon as you switch back to
+Obsidian or to a base tab. It only reads the disk: it never changes your
+notes.
+
+The command **Check open bases for changes on disk** does one check straight
+away and says how many files it picked up. Live refresh works on desktop only.
+It checks up to 5,000 files at a time, so a base over a larger folder may
+still miss some changes. Leave it off if other people's changes already show
+up on their own.
 
 ### Filter quick-toggle
 

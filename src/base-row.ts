@@ -109,6 +109,38 @@ export function trackHoverParents(plugin: Plugin): void {
 }
 
 /**
+ * Visits every component under every workspace leaf and recent hover parent:
+ * base tabs, embedded bases, canvas cards and popovers. `base` is the nearest
+ * .base file a component on the way down names (null when none does, e.g. an
+ * inline ```base block). Each component is visited once.
+ */
+export function forEachComponent(
+  app: App,
+  visit: (node: Record<string, unknown>, base: TFile | null) => void
+): void {
+  const seen = new Set<ComponentNode>();
+  const walk = (node: ComponentNode, base: TFile | null): void => {
+    seen.add(node);
+    const ownBase = node.file instanceof TFile && node.file.extension === "base" ? node.file : base;
+    visit(node as Record<string, unknown>, ownBase);
+    for (const linked of linkedComponents(node)) {
+      if (linked && typeof linked === "object" && !seen.has(linked)) walk(linked, ownBase);
+    }
+    const cards = node.canvas?.nodes;
+    if (cards instanceof Map) {
+      for (const card of cards.values() as Iterable<ComponentNode>) {
+        if (!seen.has(card)) walk(card, null);
+      }
+    }
+  };
+  app.workspace.iterateAllLeaves((leaf) => {
+    const view = leaf.view as unknown as ComponentNode | undefined;
+    if (view && !seen.has(view)) walk(view, null);
+  });
+  for (const parent of recentHoverParents) if (!seen.has(parent)) walk(parent, null);
+}
+
+/**
  * Asks the table view that rendered the row (undocumented internals, hence the
  * guards). A hover popover sits outside every view's DOM, so any view may have
  * opened it.

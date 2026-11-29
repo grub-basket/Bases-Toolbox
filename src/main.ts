@@ -50,6 +50,7 @@ import { installViewManagerButton, openViewManager } from "./view-manager";
 import { installColumnManagerButton, openColumnManager } from "./column-manager";
 import { openNewGrid } from "./gridsense";
 import { installStashpadLinks, warnIfStashpadMissing } from "./stashpad-links";
+import { checkNowWithNotice, installLiveRefresh } from "./live-refresh";
 import { excludeSkippedExtensions } from "./skip-extensions";
 import { ConditionalFormatView, VIEW_TYPE_CONDITIONAL_FORMAT, openConditionalFormatView } from "./conditional-format-view";
 import { LauncherView, VIEW_TYPE_LAUNCHER, openLauncher } from "./launcher";
@@ -111,6 +112,8 @@ export default class BasesToolboxPlugin extends Plugin {
   propertyCache: PropertyCache = new PropertyCache(this.app);
   /** Debounced re-decorate, set by installConditionalFormatting. */
   refreshConditionalFormatting?: () => void;
+  /** Restarts the live-refresh timer after its settings change. Set by installLiveRefresh. */
+  restartLiveRefresh?: () => void;
   /** The settings tab, so modals can refresh it live. Set when it mounts. */
   settingTab?: BasesToolboxSettingTab;
   /** The live "pinned values violated" toast, and whether it's currently up. */
@@ -134,6 +137,7 @@ export default class BasesToolboxPlugin extends Plugin {
     installColumnManagerButton(this);
     installKanbanButtons(this);
     installStashpadLinks(this);
+    installLiveRefresh(this);
 
     const dirty = () => this.propertyCache.markDirty();
     this.registerEvent(this.app.metadataCache.on("changed", dirty));
@@ -322,6 +326,12 @@ export default class BasesToolboxPlugin extends Plugin {
       id: "new-note-with-properties",
       name: "New note with properties",
       callback: () => void createNoteWithProperties(this),
+    });
+
+    this.addCommand({
+      id: "check-bases-for-changes",
+      name: "Check open bases for changes on disk",
+      callback: () => void checkNowWithNotice(this),
     });
 
     this.addCommand({
@@ -1177,6 +1187,41 @@ class BasesToolboxSettingTab extends PluginSettingTab {
     }
 
     new Setting(containerEl)
+      .setName("Live refresh")
+      .setDesc(
+        "For vaults shared on a network drive or synced folder, where other people's edits don't show until you restart Obsidian."
+      )
+      .setHeading();
+
+    new Setting(containerEl)
+      .setName("Check open bases for changes on disk")
+      .setDesc(
+        "Regularly re-reads the notes your open bases show, and picks up new notes in their folders, so a coworker's changes appear without a restart. Leave it off if changes already show up on their own. Desktop only."
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.liveRefresh).onChange(async (v) => {
+          this.plugin.settings.liveRefresh = v;
+          await this.plugin.savePluginData();
+          this.plugin.restartLiveRefresh?.();
+          this.display();
+        })
+      );
+
+    if (this.plugin.settings.liveRefresh) {
+      new Setting(containerEl)
+        .setName("How often")
+        .setDesc("Shorter is closer to real time but reads the disk more often, which is slower on a network drive.")
+        .addDropdown((d) => {
+          for (const s of [5, 10, 30, 60]) d.addOption(String(s), s === 60 ? "Every minute" : `Every ${s} seconds`);
+          d.setValue(String(this.plugin.settings.liveRefreshSeconds)).onChange(async (v) => {
+            this.plugin.settings.liveRefreshSeconds = Number(v);
+            await this.plugin.savePluginData();
+            this.plugin.restartLiveRefresh?.();
+          });
+        });
+    }
+
+    new Setting(containerEl)
       .setName("Read-only bases")
       .setDesc("Lock bases so their cells can't be edited (guards against accidental edits/deletes). Links and the date-picker stay clickable.")
       .setHeading();
@@ -1387,6 +1432,7 @@ class BasesToolboxSettingTab extends PluginSettingTab {
           ["Bulk edit base results", "Set, append to, remove from, or clear a property across every note the open base returns — after its filters and search — in one action. To change a property everywhere in the vault instead, use Find and replace."],
           ["Zoom into focused cell", "Opens a large editor for the Bases cell you're on, for comfortable editing of long values."],
           ["Audit aliased internal links in properties", "Finds property values whose internal links use aliases ([[Note|Alias]]) and groups them by target, flagging any note that's shown more than one way (different aliases, or aliased in some values and plain in others) — the ones worth standardizing. Read-only."],
+          ["Check open bases for changes on disk", "Re-reads the notes your open bases show, and picks up new notes in their folders, for vaults on a network drive or synced folder where other people's edits otherwise only show after a restart. Settings → Live refresh does this automatically every few seconds. Desktop only."],
           ["Toggle base filters", "Temporarily disable (and later re-enable) a base's filters without editing the .base file."],
           ["Open Stashpad notes in Stashpad", "A setting, not a command. With it on, clicking a note in a base that lives in a Stashpad folder opens it in the Stashpad view (keeping its place in the tree) rather than the plain editor; Cmd/Ctrl-click and middle-click do the same in a new tab. Only notes with a Stashpad id are redirected, so author files and anything outside a Stashpad folder open as usual. Off by default; needs the Stashpad plugin."],
           ["Exclude skipped file extensions from this base", "Appends an exclusion to the base's top-level filter so files with the extensions in your skip list (Settings → Always skip file extensions — .edtz by default) stop showing up as rows in every view. Idempotent (running it again won't duplicate), and if the base uses an “or” filter it's wrapped in an “and” so the exclusion still holds. Revertible from the bulk file change history."],

@@ -2,6 +2,9 @@
 
 All notable user-facing changes to Bases Toolbox, newest first.
 
+## 0.1.75
+- **Live refresh for shared vaults.** When several people use one vault on a network drive or a synced folder, Obsidian often misses the others' edits until a restart, because its file watcher doesn't fire there. A new setting, **Live refresh** (off by default, desktop only), checks the folders behind your open bases every few seconds and has Obsidian re-read anything that changed, so edits, new notes and removed notes show up without restarting. A new command, **Check open bases for changes on disk**, does one check on demand.
+
 ## 0.1.74
 - **"Export active base results as CSV" fills in formula columns.** Formulas, backlinks, links and the other computed columns now come out as the table shows them. They used to be blank, along with file columns such as folder, size and dates.
 - **Sync formula writes dates and links correctly.** A date formula used to be written as `true`. Dates are now written as dates, and a formula that returns a link writes the link (`[[Project]]`) rather than its plain text. An empty result is left empty rather than written as "null".
