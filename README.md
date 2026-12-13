@@ -187,7 +187,9 @@ when settings are saving, when they were last saved, and any base that couldn't
 be read or written. Changes that arrive through sync are picked up without a
 restart. If two devices changed the same color rule before syncing, both
 versions are kept: the second is named "(sync conflict copy)", so you can delete
-the one you don't want.
+the one you don't want. Each rule keeps a count of its edits, so an older copy
+written back by a device that missed your latest change never replaces your
+version; if it differs, it's kept as a conflict copy too.
 
 Good to know:
 

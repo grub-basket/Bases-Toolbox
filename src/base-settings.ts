@@ -93,7 +93,44 @@ function storedRule(r: FormatRule | StoredRule): StoredRule {
     scope: r.scope ?? "row",
     enabled: r.enabled,
     ...(r.order !== undefined ? { order: r.order } : {}),
+    ...(r.rev ? { rev: r.rev } : {}),
   };
+}
+
+/** The rule without its edit count: what it does, for "did it change". */
+const noRev = <T extends StoredRule>(r: T): T => ({ ...r, rev: undefined });
+
+/** True when `theirs` holds a rule with a lower edit count than the same rule in `before`. */
+export function hasOlderRules(before: BaseConfig | undefined, theirs: BaseConfig | undefined): boolean {
+  const was = new Map((before?.formatRules ?? []).map((r) => [r.id, r.rev]));
+  return (theirs?.formatRules ?? []).some((r) => {
+    const w = was.get(r.id);
+    return w !== undefined && r.rev !== undefined && r.rev < w;
+  });
+}
+
+/** The last saved content and edit count of each rule, by id. */
+export type RuleRevisions = Map<string, { key: string; rev: number }>;
+
+const revKey = (r: FormatRule): string => canonical({ ...storedRule(r), id: "", order: undefined, rev: undefined });
+
+export function revisionSnapshot(rules: FormatRule[]): RuleRevisions {
+  return new Map(rules.map((r) => [r.id, { key: revKey(r), rev: r.rev ?? 0 }]));
+}
+
+/**
+ * Raises the edit count of every rule edited since `last` (one taken when
+ * memory last matched what was loaded or saved), then records the new state
+ * in `last`. A rule that already carries a higher count, because it came in
+ * that way from another device, is left as it is.
+ */
+export function stampRevisions(rules: FormatRule[], last: RuleRevisions): void {
+  for (const r of rules) {
+    const was = last.get(r.id);
+    if (was && was.key !== revKey(r) && (r.rev ?? 0) <= was.rev) r.rev = was.rev + 1;
+  }
+  last.clear();
+  for (const [id, v] of revisionSnapshot(rules)) last.set(id, v);
 }
 
 /** Throws on a rule it can't use: skipping it would erase it on the next save. */
@@ -115,6 +152,7 @@ function readRule(raw: unknown, index: number): StoredRule {
     scope: (raw.scope === "cell" ? "cell" : "row") as FormatScope,
     enabled: raw.enabled !== false,
     order: typeof raw.order === "number" && Number.isFinite(raw.order) ? raw.order : undefined,
+    rev: typeof raw.rev === "number" && Number.isInteger(raw.rev) && raw.rev > 0 ? raw.rev : undefined,
   });
 }
 
@@ -241,8 +279,9 @@ export function otherDeviceCopy<T extends StoredRule>(rule: T): T {
     // Without the bases, so the same rule's copy has one id in every base.
     // Nor the rule's own ~N suffix, which can change between merges.
     // Read as stored (scope filled in), so plugin data and files agree.
-    id: `${rootId(rule.id)}-${hash(canonical(storedRule({ ...rule, id: rootId(rule.id) })))}`,
+    id: `${rootId(rule.id)}-${hash(canonical(storedRule({ ...rule, id: rootId(rule.id), rev: undefined })))}`,
     name: label.endsWith(OTHER_DEVICE_TAG) ? label : `${label} ${OTHER_DEVICE_TAG}`,
+    rev: undefined,
   };
 }
 
@@ -269,8 +308,28 @@ function mergeFilters(before: DisabledFilter[] = [], mine: DisabledFilter[] = []
  * - a filter switched off on one side stays off, one switched back on stays on.
  */
 export function applyEdits(before: FlatSettings, mine: FlatSettings, disk: FlatSettings): FlatSettings {
-  const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
   const byId = (rules: FormatRule[]) => new Map(rules.map((r) => [r.id, r]));
+  // Rules are compared without their edit counts; lists and filters as they are.
+  const same = (a: unknown, b: unknown) =>
+    canonical(Array.isArray(a) ? a.map((r: FormatRule) => noRev(r)) : isRule(a) ? noRev(a) : a) ===
+    canonical(Array.isArray(b) ? b.map((r: FormatRule) => noRev(r)) : isRule(b) ? noRev(b) : b);
+  // A rule in the file with a lower edit count than the version both last
+  // agreed on was made before that version: an out-of-date copy, or an edit
+  // made on a device that was behind. It never replaces the newer rule, but
+  // when it says something different it's kept beside it as a conflict copy,
+  // so nothing is lost. Without counts on both (an older build) there's no
+  // telling, so it merges as an ordinary edit.
+  const agreed = byId(before.formatRules);
+  const older: FormatRule[] = [];
+  disk = {
+    ...disk,
+    formatRules: disk.formatRules.map((r) => {
+      const was = agreed.get(r.id);
+      if (!(was?.rev !== undefined && r.rev !== undefined && r.rev < was.rev)) return r;
+      if (!same(r, was)) older.push(r);
+      return was;
+    }),
+  };
 
   let formatRules: FormatRule[];
   if (same(disk.formatRules, before.formatRules)) formatRules = [...mine.formatRules];
@@ -292,7 +351,7 @@ export function applyEdits(before: FlatSettings, mine: FlatSettings, disk: FlatS
       if (own) paired.add(r.id);
       if (own) {
         if (!changed(own)) add(r);
-        else if (!changed(r) || same(own, r)) add(own);
+        else if (!changed(r) || same(own, r)) add((r.rev ?? 0) > (own.rev ?? 0) && same(own, r) ? { ...own, rev: r.rev } : own);
         else {
           // Changed on both sides. A copy from an earlier merge that the file
           // still holds comes in with the file's rules; otherwise ours is kept
@@ -318,6 +377,22 @@ export function applyEdits(before: FlatSettings, mine: FlatSettings, disk: FlatS
       placed.add(r.id);
     });
   }
+
+  // Older versions from the file go right after the rule they're a version of,
+  // unless the result already says the same thing.
+  for (const r of older) {
+    const copy = otherDeviceCopy(r);
+    if (formatRules.some((x) => rootId(x.id) === copy.id || same({ ...x, id: "", name: undefined }, { ...r, id: "", name: undefined }))) continue;
+    const at = formatRules.findIndex((x) => x.id === r.id);
+    formatRules.splice(at < 0 ? formatRules.length : at + 1, 0, copy);
+  }
+
+  // The same rule in the file with a higher edit count passes its count on.
+  const theirs = byId(disk.formatRules);
+  formatRules = formatRules.map((r) => {
+    const t = theirs.get(r.id);
+    return t && (t.rev ?? 0) > (r.rev ?? 0) && same(t, r) ? { ...r, rev: t.rev } : r;
+  });
 
   const added = mine.readOnlyBases.filter((p) => !before.readOnlyBases.includes(p));
   const removed = before.readOnlyBases.filter((p) => !mine.readOnlyBases.includes(p));
@@ -349,7 +424,7 @@ export function configFromKey(key: string | undefined): BaseConfig | undefined {
  * renumbered (x~2 to x when its sibling went), so siblings pair up by content.
  */
 function alignByContent(rules: StoredRule[], baseline: StoredRule[]): StoredRule[] {
-  const key = (r: StoredRule) => canonical({ ...storedRule(r), id: "", order: undefined });
+  const key = (r: StoredRule) => canonical({ ...storedRule(r), id: "", order: undefined, rev: undefined });
   const ids: (string | undefined)[] = rules.map(() => undefined);
   const taken = new Set<string>();
   const give = (i: number, id: string) => {
@@ -431,7 +506,8 @@ export function splitByBase(flat: FlatSettings): ConfigMap {
 }
 
 const rootId = (id: string): string => id.replace(/~\d+$/, "");
-const ruleContent = (r: StoredRule): string => JSON.stringify({ ...r, id: "", order: 0 });
+const ruleContent = (r: StoredRule): string => JSON.stringify({ ...r, id: "", order: 0, rev: undefined });
+const isRule = (v: unknown): v is FormatRule => isObject(v) && typeof v.op === "string" && typeof v.property === "string";
 
 /**
  * The inverse of splitByBase. One rule stored with several bases comes back as

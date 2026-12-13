@@ -17,6 +17,7 @@ import {
   Yaml,
   baseForCompanionPath,
   combineConfigs,
+  hasOlderRules,
   configFromKey,
   mergeConfig,
   companionPathForBase,
@@ -216,6 +217,12 @@ export class BaseSettingsStorage {
   }
 
   private applyFlat(next: FlatSettings): void {
+    // Count edits made here that weren't saved yet before the merge result
+    // becomes the new starting point. Changes that came in already carry a
+    // higher count and are left as they are.
+    // On copies: these objects can be shared with what's recorded as saved.
+    next = { ...next, formatRules: next.formatRules.map((r) => ({ ...r })) };
+    this.plugin.stampRuleRevisions(next.formatRules);
     // Update rules in place: an open rule editor holds on to these objects, and
     // would otherwise go on editing ones nothing reads any more.
     const rules = this.plugin.settings.formatRules;
@@ -766,9 +773,19 @@ export class BaseSettingsStorage {
       }
     } else {
       // Edited here and changed in the file: keep both.
-      for (const path of this.dirtyPaths(cur)) {
+      const dirty = new Set(this.dirtyPaths(cur));
+      for (const path of dirty) {
         const config = configs.get(path);
         if (!unreadable.has(path) && configKey(config) !== configKey(this.stored.get(path))) {
+          forced.set(path, this.mergeWithBaseline(path, cur.get(path), config));
+        }
+      }
+      // Not edited here, but the file brings back an older version of a rule
+      // (a lower edit count than what was last agreed): merge, so it can't
+      // replace the newer one.
+      for (const [path, config] of configs) {
+        if (dirty.has(path) || unreadable.has(path) || !this.owns(path)) continue;
+        if (hasOlderRules(configFromKey(this.baseline.get(path)), config)) {
           forced.set(path, this.mergeWithBaseline(path, cur.get(path), config));
         }
       }
@@ -798,7 +815,8 @@ export class BaseSettingsStorage {
   private settle(path: string, p: Pending, file: BaseConfig | undefined): BaseConfig | undefined {
     const now = configKey(file);
     if (now === p.seen) return p.config ?? undefined; // the file didn't change
-    if (configKey(p.config) === p.seen) return file; // we didn't change it
+    // We didn't change it: take the file, unless it brings back older versions.
+    if (configKey(p.config) === p.seen && !hasOlderRules(configFromKey(p.seen), file)) return file;
     // An entry without a record of the file can't tell their edits from ours.
     if (p.seen === undefined || (p.seen && !configFromKey(p.seen))) return combineConfigs(p.config ?? undefined, file);
     return mergeConfig(path, configFromKey(p.seen), p.config ?? undefined, file);
@@ -950,8 +968,10 @@ export class BaseSettingsStorage {
           own.retried = true;
           forced.set(path, splitByBase(this.flat()).get(path));
           rewrite.add(path);
-        } else if (dirty.has(path)) {
-          // Edited here and changed in the file: keep both.
+        } else if (dirty.has(path) || hasOlderRules(configFromKey(this.baseline.get(path)), config)) {
+          // Edited here and changed in the file: keep both. Also when the file
+          // brings back an older version of a rule (a lower edit count than
+          // what was last agreed), so it can't replace the newer one.
           forced.set(path, this.mergeWithBaseline(path, splitByBase(this.flat()).get(path), config));
           rewrite.add(path);
         }

@@ -2,6 +2,9 @@
 
 All notable user-facing changes to Bases Toolbox, newest first.
 
+## 0.1.81
+- **An out-of-date copy from another device no longer undoes your changes.** Each color rule now keeps a count of its edits. An older version written back by another device never replaces your newer one; if it differs, it's kept beside yours as a `(sync conflict copy)`. Changing a rule back on purpose is a new edit and still syncs.
+
 ## 0.1.80
 - **Following another device's storage switch now merges properly.** A rule you deleted, a filter you switched back on, or read-only you turned off on this device is no longer undone by the other device's copy, and a rule missing from that copy is kept. A rule deleted on one device no longer comes back when the other device added a rule ahead of it. If another device clears a base's settings after moving them elsewhere, your unsaved changes to that base are kept.
 

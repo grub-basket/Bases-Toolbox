@@ -1,6 +1,6 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, debounce, setIcon } from "obsidian";
 import { AllowedValuesAuditModal, anyPinViolations, installAllowedValuePicker } from "./allowed-values";
-import { FlatSettings, STORAGE_MODES, StorageMode } from "./base-settings";
+import { FlatSettings, RuleRevisions, STORAGE_MODES, StorageMode, revisionSnapshot, stampRevisions } from "./base-settings";
 import { BaseSettingsStorageModal, renderBaseSettingsSection, renderStorageStatus } from "./base-settings-modal";
 import { BaseSettingsStorage, checkSharedPath } from "./base-settings-storage";
 import { openBulkEdit } from "./bulk-edit";
@@ -878,12 +878,26 @@ export default class BasesToolboxPlugin extends Plugin {
       this.settings.companionBaseExclusionApplied = true;
       await this.writePluginData();
     }
+    this.noteRuleRevisions();
   }
 
   /** Lazily-created bucket files (CF rules, allowed values, forks, …). */
   private bucketStores = new Map<string, JsonStore<Record<string, unknown>>>();
   /** Last-written JSON per bucket, so unchanged buckets are skipped on save. */
   private bucketClean = new Map<string, string>();
+
+  /** Each rule as last loaded, merged or saved, to count edits made here. */
+  private ruleRevs: RuleRevisions = new Map();
+
+  /** The rules in memory now are the starting point for counting edits. */
+  noteRuleRevisions(): void {
+    this.ruleRevs = revisionSnapshot(this.settings.formatRules);
+  }
+
+  /** Raises the count of rules edited since the last snapshot; `rules` becomes the new one. */
+  stampRuleRevisions(rules: FormatRule[] = this.settings.formatRules): void {
+    stampRevisions(rules, this.ruleRevs);
+  }
 
   private bucketStore(rel: string): JsonStore<Record<string, unknown>> {
     let s = this.bucketStores.get(rel);
@@ -917,6 +931,8 @@ export default class BasesToolboxPlugin extends Plugin {
    */
   async savePluginData(): Promise<void> {
     await this.dataReady; // never let an early save write defaults over real data
+    // Rules edited here get their edit count raised before anything is written.
+    this.stampRuleRevisions();
     // First, so a setting leaving the plugin's files is already noted elsewhere.
     await this.baseSettings.noteChanges();
     return this.writePluginData();

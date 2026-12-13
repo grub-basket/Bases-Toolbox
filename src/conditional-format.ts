@@ -92,6 +92,9 @@ export interface FormatRule {
   /** Position among all rules. Only used when rules are stored across several
    * files (see base-settings.ts); the list order is what counts in memory. */
   order?: number;
+  /** Raised by one each time this rule is edited, so a merge can tell an
+   * out-of-date copy from another device apart from a real change. */
+  rev?: number;
 }
 
 export type FormatOp =
