@@ -205,10 +205,67 @@ export function canonical(value: unknown): string {
   );
 }
 
+/** Short words for a rule's condition, for naming a kept copy. */
+const OP_WORDS: Record<FormatOp, string> = {
+  equals: "equals",
+  "not-equals": "does not equal",
+  contains: "contains",
+  gt: ">",
+  gte: "≥",
+  lt: "<",
+  lte: "≤",
+  empty: "is empty",
+  "not-empty": "is not empty",
+  duplicated: "is duplicated",
+};
+const VALUELESS = new Set<FormatOp>(["empty", "not-empty", "duplicated"]);
+export const OTHER_DEVICE_TAG = "(sync conflict copy)";
+
+function hash(text: string): string {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+/**
+ * The other device's version of a rule both devices changed, kept next to ours
+ * under its own id and a name that says where it came from. The id comes from
+ * the content, so running the same merge twice doesn't make a second copy.
+ */
+export function otherDeviceCopy<T extends StoredRule>(rule: T): T {
+  const label =
+    rule.name?.trim() ||
+    `${rule.property || "(property)"} ${OP_WORDS[rule.op] ?? rule.op}${VALUELESS.has(rule.op) ? "" : ` ${rule.value}`}`;
+  return {
+    ...rule,
+    // Without the bases, so the same rule's copy has one id in every base.
+    // Nor the rule's own ~N suffix, which can change between merges.
+    id: `${rootId(rule.id)}-${hash(canonical({ ...rule, id: rootId(rule.id), bases: undefined }))}`,
+    name: label.endsWith(OTHER_DEVICE_TAG) ? label : `${label} ${OTHER_DEVICE_TAG}`,
+  };
+}
+
+const filterKey = (f: DisabledFilter): string => JSON.stringify([f.scope, f.conj, f.text]);
+
+/** Filters switched off: our own switches applied on top of the file's list. */
+function mergeFilters(before: DisabledFilter[] = [], mine: DisabledFilter[] = [], disk: DisabledFilter[] = []): DisabledFilter[] {
+  const had = new Set(before.map(filterKey));
+  const have = new Set(mine.map(filterKey));
+  const out = disk.filter((f) => !had.has(filterKey(f)) || have.has(filterKey(f)));
+  const present = new Set(out.map(filterKey));
+  for (const f of mine) if (!had.has(filterKey(f)) && !present.has(filterKey(f))) out.push(f);
+  return out;
+}
+
 /**
  * The file's settings with our own edits applied on top. `before` is what the
  * file held when we last read or wrote it, so `mine` against `before` is
- * exactly what was added, changed or removed here.
+ * exactly what was added, changed or removed here, and `disk` against `before`
+ * what another device did. Nothing either side added or changed is dropped:
+ * - a rule changed on both sides is kept twice: ours, then theirs as a copy
+ *   named "(sync conflict copy)", for the person to pick from;
+ * - a rule deleted on one side and changed on the other is kept, changed;
+ * - a filter switched off on one side stays off, one switched back on stays on.
  */
 export function applyEdits(before: FlatSettings, mine: FlatSettings, disk: FlatSettings): FlatSettings {
   const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
@@ -221,11 +278,29 @@ export function applyEdits(before: FlatSettings, mine: FlatSettings, disk: FlatS
     const was = byId(before.formatRules);
     const ours = byId(mine.formatRules);
     const edited = (r: FormatRule) => was.has(r.id) && !same(r, was.get(r.id));
+    // Added counts as changed: two sides adding different rules under one id
+    // keep both.
+    const changed = (r: FormatRule) => !was.has(r.id) || edited(r);
     formatRules = [];
+    const add = (r: FormatRule) => formatRules.push(r);
     for (const r of disk.formatRules) {
       const own = ours.get(r.id);
-      if (own) formatRules.push(edited(own) ? own : r);
-      else if (!was.has(r.id)) formatRules.push(r); // otherwise it was deleted here
+      if (own) {
+        if (!changed(own)) add(r);
+        else if (!changed(r) || same(own, r)) add(own);
+        else {
+          // Changed on both sides. A copy from an earlier merge that the file
+          // still holds comes in with the file's rules; otherwise ours is kept
+          // as it is here, edits included.
+          const copy = otherDeviceCopy(r);
+          add(own);
+          if (!disk.formatRules.some((x) => rootId(x.id) === copy.id)) {
+            add(mine.formatRules.find((x) => rootId(x.id) === copy.id) ?? copy);
+          }
+        }
+      } else if (!was.has(r.id) || edited(r)) {
+        add(r); // added there, or changed there and deleted here
+      }
     }
     // Rules added here, or edited here and deleted there, go after the rule
     // they follow in our list.
@@ -246,10 +321,71 @@ export function applyEdits(before: FlatSettings, mine: FlatSettings, disk: FlatS
   const disabledFilters = { ...disk.disabledFilters };
   for (const path of new Set([...Object.keys(before.disabledFilters), ...Object.keys(mine.disabledFilters)])) {
     if (same(mine.disabledFilters[path], before.disabledFilters[path])) continue;
-    if (mine.disabledFilters[path]) disabledFilters[path] = mine.disabledFilters[path];
+    const list = mergeFilters(before.disabledFilters[path], mine.disabledFilters[path], disk.disabledFilters[path]);
+    if (list.length) disabledFilters[path] = list;
     else delete disabledFilters[path];
   }
   return { formatRules, readOnlyBases, disabledFilters };
+}
+
+/** The current file content, from a configKey ("" = nothing stored). */
+export function configFromKey(key: string | undefined): BaseConfig | undefined {
+  if (!key) return undefined;
+  try {
+    // The same checks as a settings file, so a damaged value can't break a merge.
+    return readConfig(JSON.parse(key));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Per-base ids move: x~2 becomes x when another base's version of x goes
+ * away. Where a root has exactly one rule on each side, `rules` takes the id
+ * `to` uses, so the same rule is matched rather than seen as deleted and added.
+ */
+function alignIds(rules: StoredRule[], to: StoredRule[], baseline: StoredRule[]): StoredRule[] {
+  const count = (list: StoredRule[]) => {
+    const n = new Map<string, StoredRule[]>();
+    for (const r of list) n.set(rootId(r.id), [...(n.get(rootId(r.id)) ?? []), r]);
+    return n;
+  };
+  const target = count(to);
+  const here = count(rules);
+  // Several rules with this root last time: which one moved can't be told.
+  const before = count(baseline);
+  return rules.map((r) => {
+    const t = target.get(rootId(r.id));
+    const ok = t?.length === 1 && here.get(rootId(r.id))?.length === 1 && (before.get(rootId(r.id))?.length ?? 0) <= 1;
+    return ok && t[0].id !== r.id ? { ...r, id: t[0].id } : r;
+  });
+}
+
+/**
+ * One base's settings, three ways: `before` is what the file held when we last
+ * read or wrote it, `mine` what's here now, `theirs` what the file holds now.
+ * Same rules as applyEdits, so edits from both sides are all kept.
+ */
+export function mergeConfig(
+  path: string,
+  before: BaseConfig | undefined,
+  mine: BaseConfig | undefined,
+  theirs: BaseConfig | undefined
+): BaseConfig | undefined {
+  // Rules keep their stored ids (joinBases would renumber a base's x~2).
+  const flat = (c: BaseConfig | undefined): FlatSettings => ({
+    formatRules: (c?.formatRules ?? []).map((r) => ({ ...r, ...(path === ALL_BASES ? {} : { bases: [path] }) })),
+    readOnlyBases: c?.readOnly && path !== ALL_BASES ? [path] : [],
+    disabledFilters: c?.disabledFilters?.length && path !== ALL_BASES ? { [path]: c.disabledFilters.map((f) => ({ ...f })) } : {},
+  });
+  const align = (c: BaseConfig | undefined, to: StoredRule[]): BaseConfig | undefined =>
+    c?.formatRules ? { ...c, formatRules: alignIds(c.formatRules, to, before?.formatRules ?? []) } : c;
+  // Line ids up with ours (or, for a rule we don't have, with the baseline's).
+  const ref = [...(mine?.formatRules ?? []), ...(before?.formatRules ?? []).filter((r) => !(mine?.formatRules ?? []).some((m) => rootId(m.id) === rootId(r.id)))];
+  const merged = applyEdits(flat(align(before, ref)), flat(mine), flat(align(theirs, ref)));
+  merged.formatRules = merged.formatRules.map((r) => ({ ...r }));
+  numberRules(merged.formatRules);
+  return splitByBase(merged).get(path);
 }
 
 /** What each base owns. Rules for all bases land under ALL_BASES. */
@@ -340,39 +476,80 @@ export function joinBases(configs: ConfigMap): FlatSettings {
 }
 
 /**
- * Both configs in one. Where they hold the same rule, `preferred` wins; a rule
- * set up separately on two devices (same condition and colour) is kept once.
+ * Both configs in one. Nothing is deleted: every rule and filter from either
+ * side is kept. A rule set up separately on two devices (same condition and
+ * colour) is kept once. Where both hold the same rule in different versions:
+ * - with `before` (what both started from), the side that didn't change it
+ *   gives way, and if both changed it, both versions are kept, the other one
+ *   as a "(sync conflict copy)";
+ * - without it there's no telling which is newer, so `preferred` wins.
  */
-export function combineConfigs(preferred: BaseConfig | undefined, other: BaseConfig | undefined): BaseConfig | undefined {
+export function combineConfigs(
+  preferred: BaseConfig | undefined,
+  other: BaseConfig | undefined,
+  before?: BaseConfig
+): BaseConfig | undefined {
   if (!preferred || !other) return preferred ?? other;
   const look = (r: StoredRule) => ruleContent({ ...r, name: undefined, enabled: true });
-  const ids = new Set(preferred.formatRules?.map((r) => rootId(r.id)));
   const looks = new Set(preferred.formatRules?.map(look));
-  const filterKey = (f: DisabledFilter) => JSON.stringify([f.scope, f.conj, f.text]);
+  const mineList = preferred.formatRules ?? [];
+  const beforeList = before?.formatRules ?? [];
+  // The same rule: same id, or else the only one with the same root (ids can
+  // differ in their ~N suffix from place to place). By root only when `other`
+  // also has just one rule with that root, so siblings aren't paired wrongly.
+  const otherRoots = new Map<string, number>();
+  for (const r of other.formatRules ?? []) otherRoots.set(rootId(r.id), (otherRoots.get(rootId(r.id)) ?? 0) + 1);
+  const find = (list: StoredRule[], id: string): StoredRule | undefined =>
+    list.find((x) => x.id === id) ??
+    (otherRoots.get(rootId(id)) === 1
+      ? ((same) => (same.length === 1 ? same[0] : undefined))(list.filter((x) => rootId(x.id) === rootId(id)))
+      : undefined);
+  const rules = [...mineList];
+  const matched = new Set<StoredRule>();
+  for (const r of other.formatRules ?? []) {
+    const own = find(mineList.filter((x) => !matched.has(x)), r.id);
+    if (!own) {
+      const sameRoot = mineList.some((x) => rootId(x.id) === rootId(r.id));
+      if ((before || !sameRoot) && !looks.has(look(r))) rules.push(r);
+      continue;
+    }
+    matched.add(own);
+    const content = ruleContent(r);
+    const old = find(beforeList, r.id);
+    const was = old && ruleContent(old);
+    if (!before || content === ruleContent(own) || content === was) continue;
+    if (ruleContent(own) === was) {
+      rules[rules.indexOf(own)] = r; // changed only there
+    } else {
+      const copy = otherDeviceCopy(r); // changed on both sides
+      if (!rules.some((x) => rootId(x.id) === copy.id || ruleContent(x) === content)) rules.push(copy);
+    }
+  }
   const filters = new Set(preferred.disabledFilters?.map(filterKey));
-  return makeConfig(
-    !!preferred.readOnly || !!other.readOnly,
-    [
-      ...(preferred.formatRules ?? []),
-      ...(other.formatRules ?? []).filter((r) => !ids.has(rootId(r.id)) && !looks.has(look(r))),
-    ],
-    [
-      ...(preferred.disabledFilters ?? []),
-      ...(other.disabledFilters ?? []).filter((f) => !filters.has(filterKey(f))),
-    ]
-  );
+  // Two identical rules in one base do nothing the first doesn't.
+  const seen = new Set<string>();
+  const unique = rules.filter((r) => !seen.has(ruleContent(r)) && !!seen.add(ruleContent(r)));
+  return makeConfig(!!preferred.readOnly || !!other.readOnly, unique, [
+    ...(preferred.disabledFilters ?? []),
+    ...(other.disabledFilters ?? []).filter((f) => !filters.has(filterKey(f))),
+  ]);
 }
 
 /** What to do for a base that has settings here AND in the place being moved to. */
 export type MergeStrategy = "combine" | "theirs" | "mine";
 
 /** Every base found in either place is kept; the strategy only settles overlaps. */
-export function mergeForMove(mine: ConfigMap, theirs: ConfigMap, strategy: MergeStrategy): ConfigMap {
+export function mergeForMove(
+  mine: ConfigMap,
+  theirs: ConfigMap,
+  strategy: MergeStrategy,
+  before?: (path: string) => BaseConfig | undefined
+): ConfigMap {
   const out: ConfigMap = new Map(mine);
   for (const [path, config] of theirs) {
     const own = mine.get(path);
     if (!own || strategy === "theirs") out.set(path, config);
-    else if (strategy === "combine") out.set(path, combineConfigs(config, own)!);
+    else if (strategy === "combine") out.set(path, combineConfigs(config, own, before?.(path))!);
   }
   return out;
 }

@@ -17,6 +17,8 @@ import {
   Yaml,
   baseForCompanionPath,
   combineConfigs,
+  configFromKey,
+  mergeConfig,
   companionPathForBase,
   configKey,
   joinBases,
@@ -270,8 +272,7 @@ export class BaseSettingsStorage {
     for (const path of new Set([...cur.keys(), ...this.baseline.keys()])) {
       if (except.has(path)) continue;
       const key = configKey(cur.get(path));
-      if (key) this.baseline.set(path, key);
-      else this.baseline.delete(path);
+      this.setBaseline(path, key);
     }
   }
 
@@ -671,9 +672,26 @@ export class BaseSettingsStorage {
   }
 
   private markSaved(path: string, config: BaseConfig | null): void {
-    const key = configKey(config);
+    this.setBaseline(path, configKey(config));
+  }
+
+  private setBaseline(path: string, key: string): void {
     if (key) this.baseline.set(path, key);
     else this.baseline.delete(path);
+  }
+
+  /**
+   * Three-way merge of one base against its baseline. A late copy from a device
+   * that hadn't seen our last save isn't detected (beyond an exact match of
+   * what we replaced): it reads as that device's edit, and can undo our save
+   * or leave a conflict copy. A guess at staleness could undo a real edit.
+   */
+  private mergeWithBaseline(path: string, mine: BaseConfig | undefined, theirs: BaseConfig | undefined): BaseConfig | undefined {
+    const before = configFromKey(this.baseline.get(path));
+    // Nothing to compare against (or the file held nothing): every rule from
+    // both is kept, ours winning where both have the same one, as before.
+    if (!before) return combineConfigs(mine, theirs);
+    return mergeConfig(path, before, mine, theirs);
   }
 
   /* ---------- loading ---------- */
@@ -705,7 +723,7 @@ export class BaseSettingsStorage {
     return this.enqueue(() => this.reloadNow());
   }
 
-  private async reloadNow(): Promise<void> {
+  private async reloadNow(agreed?: (path: string) => BaseConfig | undefined): Promise<void> {
     if (this.mode === "plugin") {
       this.loaded = true;
       this.emit(null);
@@ -728,23 +746,26 @@ export class BaseSettingsStorage {
     const cur = splitByBase(this.flat());
     const forced = new Map<string, BaseConfig | undefined>();
     if (first) {
-      // Anything already in memory was added while this was loading.
+      // Anything already in memory was added while this was loading. Right
+      // after following another device's switch, `agreed` says what each base
+      // held when both devices last agreed, so a rule changed on only one side
+      // takes that change and one changed on both keeps both versions.
       for (const [path, config] of cur) {
-        if (this.owns(path)) forced.set(path, combineConfigs(configs.get(path), config));
+        if (this.owns(path)) forced.set(path, combineConfigs(configs.get(path), config, agreed?.(path)));
       }
       // With no readable file to compare against, the journal is all there is.
       const noneToCompare = noFile || (this.mode === "shared" && !this.file(this.sharedPath));
       for (const [path, p] of this.pending) {
         if (p.orphan) continue;
         const alone = noneToCompare || unreadable.has(path);
-        forced.set(path, alone ? (p.config ?? undefined) : this.settle(p, configs.get(path)));
+        forced.set(path, alone ? (p.config ?? undefined) : this.settle(path, p, configs.get(path)));
       }
     } else {
       // Edited here and changed in the file: keep both.
       for (const path of this.dirtyPaths(cur)) {
         const config = configs.get(path);
         if (!unreadable.has(path) && configKey(config) !== configKey(this.stored.get(path))) {
-          forced.set(path, combineConfigs(cur.get(path), config));
+          forced.set(path, this.mergeWithBaseline(path, cur.get(path), config));
         }
       }
     }
@@ -770,11 +791,13 @@ export class BaseSettingsStorage {
   }
 
   /** An edit noted before a restart, against what its file holds now. */
-  private settle(p: Pending, file: BaseConfig | undefined): BaseConfig | undefined {
+  private settle(path: string, p: Pending, file: BaseConfig | undefined): BaseConfig | undefined {
     const now = configKey(file);
     if (now === p.seen) return p.config ?? undefined; // the file didn't change
     if (configKey(p.config) === p.seen) return file; // we didn't change it
-    return combineConfigs(p.config ?? undefined, file);
+    // An entry without a record of the file can't tell their edits from ours.
+    if (p.seen === undefined || (p.seen && !configFromKey(p.seen))) return combineConfigs(p.config ?? undefined, file);
+    return mergeConfig(path, configFromKey(p.seen), p.config ?? undefined, file);
   }
 
   /** Plugin settings synced from another device that has picked another place. */
@@ -783,11 +806,18 @@ export class BaseSettingsStorage {
       const s = this.plugin.settings;
       const from = this.mode;
       if (mode === from && (mode !== "shared" || sharedPath === this.sharedPath)) return;
+      // Taken before the flush: an edit still waiting to save hasn't been
+      // seen by the other device, so it mustn't count as agreed.
+      const baseline = new Map(this.baseline);
       await this.flushNow();
       this.loaded = false; // until the new place is read, the plugin's files keep what they have
       s.baseSettingsStorage = mode;
       s.baseSettingsSharedPath = sharedPath;
       const waiting = [...this.pending].filter(([, p]) => p.orphan);
+      // What each base held when both devices last agreed. Coming from the
+      // plugin's own files, that's what they held (filled in below once read).
+      let agreed: ((path: string) => BaseConfig | undefined) | undefined =
+        from === "plugin" ? undefined : (path) => (path === ALL_BASES && from !== "shared" ? undefined : configFromKey(baseline.get(path)));
       for (const map of [this.stored, this.baseline, this.pending, this.unreadable, this.failed, this.lastWrite]) map.clear();
       // Going on matters more than the journal: nothing saves until this is done.
       await this.writeJournal().catch((e) => console.error("[Bases Toolbox] Could not write unsaved settings.", e));
@@ -798,7 +828,14 @@ export class BaseSettingsStorage {
         numberRules(read.disk.formatRules);
         numberRules(s.formatRules);
         const disk = splitByBase(read.disk);
-        const merged = mergeForMove(splitByBase(this.flat()), disk, "combine");
+        // What each base held when both devices last agreed, so an edit made
+        // on only one side wins, and one made on both keeps both versions.
+        const before = splitByBase(read.before);
+        agreed = (path) =>
+          from === "plugin" || (path === ALL_BASES && from !== "shared")
+            ? before.get(path)
+            : configFromKey(baseline.get(path));
+        const merged = mergeForMove(splitByBase(this.flat()), disk, "combine", agreed);
         // Rules for all bases stay in the plugin's files unless the shared file
         // is involved, so what's there now is the latest. A switch to the shared
         // file empties them, which doesn't mean they were deleted.
@@ -811,7 +848,7 @@ export class BaseSettingsStorage {
       }
       this.plugin.expectSyncedFiles();
       // What's in memory now is combined with what the new place holds.
-      await this.reloadNow();
+      await this.reloadNow(agreed);
       await this.plugin.savePluginData();
     });
   }
@@ -911,7 +948,7 @@ export class BaseSettingsStorage {
           rewrite.add(path);
         } else if (dirty.has(path)) {
           // Edited here and changed in the file: keep both.
-          forced.set(path, combineConfigs(splitByBase(this.flat()).get(path), config));
+          forced.set(path, this.mergeWithBaseline(path, splitByBase(this.flat()).get(path), config));
           rewrite.add(path);
         }
       }

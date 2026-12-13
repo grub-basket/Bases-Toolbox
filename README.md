@@ -185,7 +185,9 @@ plugin's folder (`backups/`) first.
 A status line in the settings and in the conditional formatting panel shows
 when settings are saving, when they were last saved, and any base that couldn't
 be read or written. Changes that arrive through sync are picked up without a
-restart.
+restart. If two devices changed the same color rule before syncing, both
+versions are kept: the second is named "(sync conflict copy)", so you can delete
+the one you don't want.
 
 Good to know:
 
