@@ -2,6 +2,9 @@
 
 All notable user-facing changes to Bases Toolbox, newest first.
 
+## 0.1.79
+- **Sync merges handle a base that holds two versions of the same rule.** A rule deleted on one device no longer comes back when the base also has a sibling version of it, two separate additions are no longer labelled as a conflict, and a settings file with two rules sharing an id keeps both instead of doubling this device's version.
+
 ## 0.1.78
 - **When two devices change the same color rule before they sync, both versions are kept.** One version keeps its place and the other is added after it, named "(sync conflict copy)"; delete the one you don't want. A rule deleted on one device and changed on the other is kept, and switched-off filters are merged one by one instead of one device's list replacing the other's.
 

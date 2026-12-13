@@ -240,7 +240,8 @@ export function otherDeviceCopy<T extends StoredRule>(rule: T): T {
     ...rule,
     // Without the bases, so the same rule's copy has one id in every base.
     // Nor the rule's own ~N suffix, which can change between merges.
-    id: `${rootId(rule.id)}-${hash(canonical({ ...rule, id: rootId(rule.id), bases: undefined }))}`,
+    // Read as stored (scope filled in), so plugin data and files agree.
+    id: `${rootId(rule.id)}-${hash(canonical(storedRule({ ...rule, id: rootId(rule.id) })))}`,
     name: label.endsWith(OTHER_DEVICE_TAG) ? label : `${label} ${OTHER_DEVICE_TAG}`,
   };
 }
@@ -283,8 +284,12 @@ export function applyEdits(before: FlatSettings, mine: FlatSettings, disk: FlatS
     const changed = (r: FormatRule) => !was.has(r.id) || edited(r);
     formatRules = [];
     const add = (r: FormatRule) => formatRules.push(r);
+    // A file edited by hand can hold two rules with one id: only the first
+    // pairs with ours, the rest count as the file's own.
+    const paired = new Set<string>();
     for (const r of disk.formatRules) {
-      const own = ours.get(r.id);
+      const own = paired.has(r.id) ? undefined : ours.get(r.id);
+      if (own) paired.add(r.id);
       if (own) {
         if (!changed(own)) add(r);
         else if (!changed(r) || same(own, r)) add(own);
@@ -340,24 +345,20 @@ export function configFromKey(key: string | undefined): BaseConfig | undefined {
 }
 
 /**
- * Per-base ids move: x~2 becomes x when another base's version of x goes
- * away. Where a root has exactly one rule on each side, `rules` takes the id
- * `to` uses, so the same rule is matched rather than seen as deleted and added.
+ * A rule unchanged since last time keeps last time's id, even if it was
+ * renumbered (x~2 to x when its sibling went), so siblings pair up by content.
  */
-function alignIds(rules: StoredRule[], to: StoredRule[], baseline: StoredRule[]): StoredRule[] {
-  const count = (list: StoredRule[]) => {
-    const n = new Map<string, StoredRule[]>();
-    for (const r of list) n.set(rootId(r.id), [...(n.get(rootId(r.id)) ?? []), r]);
-    return n;
-  };
-  const target = count(to);
-  const here = count(rules);
-  // Several rules with this root last time: which one moved can't be told.
-  const before = count(baseline);
+function alignByContent(rules: StoredRule[], baseline: StoredRule[]): StoredRule[] {
+  const key = (r: StoredRule) => canonical({ ...storedRule(r), id: "", order: undefined });
+  const used = new Set(rules.map((r) => r.id));
   return rules.map((r) => {
-    const t = target.get(rootId(r.id));
-    const ok = t?.length === 1 && here.get(rootId(r.id))?.length === 1 && (before.get(rootId(r.id))?.length ?? 0) <= 1;
-    return ok && t[0].id !== r.id ? { ...r, id: t[0].id } : r;
+    const own = baseline.find((b) => b.id === r.id);
+    if (own && key(own) === key(r)) return r;
+    const was = baseline.find((b) => !used.has(b.id) && rootId(b.id) === rootId(r.id) && key(b) === key(r));
+    if (!was) return r;
+    used.delete(r.id);
+    used.add(was.id);
+    return { ...r, id: was.id };
   });
 }
 
@@ -378,11 +379,12 @@ export function mergeConfig(
     readOnlyBases: c?.readOnly && path !== ALL_BASES ? [path] : [],
     disabledFilters: c?.disabledFilters?.length && path !== ALL_BASES ? { [path]: c.disabledFilters.map((f) => ({ ...f })) } : {},
   });
-  const align = (c: BaseConfig | undefined, to: StoredRule[]): BaseConfig | undefined =>
-    c?.formatRules ? { ...c, formatRules: alignIds(c.formatRules, to, before?.formatRules ?? []) } : c;
-  // Line ids up with ours (or, for a rule we don't have, with the baseline's).
-  const ref = [...(mine?.formatRules ?? []), ...(before?.formatRules ?? []).filter((r) => !(mine?.formatRules ?? []).some((m) => rootId(m.id) === rootId(r.id)))];
-  const merged = applyEdits(flat(align(before, ref)), flat(mine), flat(align(theirs, ref)));
+  const was = before?.formatRules ?? [];
+  const byContent = (c: BaseConfig | undefined): BaseConfig | undefined =>
+    c?.formatRules ? { ...c, formatRules: alignByContent(c.formatRules, was) } : c;
+  mine = byContent(mine);
+  theirs = byContent(theirs);
+  const merged = applyEdits(flat(before), flat(mine), flat(theirs));
   merged.formatRules = merged.formatRules.map((r) => ({ ...r }));
   numberRules(merged.formatRules);
   return splitByBase(merged).get(path);
