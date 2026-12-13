@@ -93,6 +93,7 @@ const SECTIONS: Section[] = [
       tool({ name: "Kanban card order", desc: "Give a base's kanban a persistent, manual card order", icon: "kanban-square", command: "kanban-manual-order", scope: "base" }),
       tool({ name: "Hide empty kanban columns", desc: "Toggle hiding columns with no cards on a kanban base", icon: "gallery-vertical-end", command: "kanban-toggle-hide-empty", scope: "base" }),
       tool({ name: "Exclude skipped extensions", desc: "Filter files like .edtz out of a base (uses your skip list)", icon: "file-x", command: "exclude-skipped-extensions", scope: "base" }),
+      tool({ name: "Where base settings are stored", desc: "Keep color rules, read-only and switched-off filters with each base so they sync", icon: "hard-drive", command: "choose-base-settings-storage", scope: "display" }),
       view({ name: "Conditional formatting", desc: "Color Bases rows/cells by value", icon: "paintbrush", type: VIEW_TYPE_CONDITIONAL_FORMAT, scope: "display" }),
     ],
   },

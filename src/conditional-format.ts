@@ -89,6 +89,9 @@ export interface FormatRule {
   /** Base file paths this rule applies to; empty/undefined = all bases. */
   bases?: string[];
   enabled: boolean;
+  /** Position among all rules. Only used when rules are stored across several
+   * files (see base-settings.ts); the list order is what counts in memory. */
+  order?: number;
 }
 
 export type FormatOp =

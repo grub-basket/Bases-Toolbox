@@ -158,6 +158,48 @@ cards and hover popovers, whether or not the table shows a file column.
 Manage the rules in the plugin settings or in a sidebar panel (command:
 **Open conditional formatting panel**), which can pop out to its own tab.
 
+### Where base settings are stored
+
+Some settings belong to one base: color rules limited to certain bases,
+switched-off filters, and read-only. By default they live with the plugin's
+other settings, so they only reach another device if you sync plugin settings.
+You can keep them with your notes instead. Run **Choose where base settings are
+stored**, or use Settings → Bases Toolbox → Where base settings are stored.
+
+- **Plugin data** (default): nothing is added to your vault.
+- **Inside each .base file**: a `basesToolbox` section in the base itself.
+  Obsidian ignores the section and keeps it when it saves the file. It travels
+  with the base when you sync, move, copy or share it.
+- **A file next to each base**: `Projects.base` gets
+  `Projects.base-toolbox.json` in the same folder. The file follows the base
+  when you rename or move it in Obsidian.
+- **One file in the vault**: a single `.json` file, wherever you like. This is
+  the only one that also carries color rules for all bases.
+
+You can switch between the four at any time. The dialog says what will move and
+what is already in the new place. If a base has settings in both, you choose
+whether to combine them or keep one side. It shows progress as it works, reads
+every new copy back before clearing the old one, and saves a backup in the
+plugin's folder (`backups/`) first.
+
+A status line in the settings and in the conditional formatting panel shows
+when settings are saving, when they were last saved, and any base that couldn't
+be read or written. Changes that arrive through sync are picked up without a
+restart.
+
+Good to know:
+
+- Each device chooses its own place, unless you also sync plugin settings. After
+  syncing, pick the same one on your other devices. Bases Toolbox offers it at
+  startup when it finds settings there.
+- With the first three, color rules for all bases stay in plugin data, because
+  no single base owns them. To move one, pick its sheets in the rule.
+- Settings written by a newer version of the plugin, or a file with a
+  formatting error, are never overwritten. Your changes wait until the file can
+  be read.
+- If you use Obsidian Sync with one of the `.json` choices, turn on **Sync all
+  other types**.
+
 ### CSV import & export
 
 Both **Import CSV as notes** and **Export to CSV** are their own panels — open
@@ -662,6 +704,11 @@ never sends anything anywhere, and there is no telemetry or analytics.
 - **Reading and writing note files** — property edits, find & replace, and the
   format doctor modify frontmatter through the standard Obsidian file API, only
   when you ask them to.
+- **Writing settings files in your vault** — only if you choose to keep base
+  settings outside plugin data (see
+  [Where base settings are stored](#where-base-settings-are-stored)). Those
+  settings are then saved to your `.base` files or `.json` files as you change
+  them.
 
 ## Development
 

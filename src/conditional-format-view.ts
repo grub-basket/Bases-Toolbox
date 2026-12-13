@@ -17,6 +17,7 @@ import {
   scheduleRedecorate,
   VALUELESS_OPS,
 } from "./conditional-format";
+import { renderStorageStatus } from "./base-settings-modal";
 import { attachPropertySuggest, attachValueSuggest } from "./suggest";
 import { installSidebarAction } from "./view-refresh";
 
@@ -72,8 +73,10 @@ export class ConditionalFormatView extends ItemView {
     popout.setAttribute("aria-label", "Open in a main tab");
     popout.addEventListener("click", () => void this.openInMainTab());
 
+    renderStorageStatus(this.plugin, root);
+
     const rules = this.plugin.settings.formatRules;
-    if (!rules.length) {
+    if (!rules.length && this.plugin.baseSettings.loaded) {
       root.createDiv({ cls: "bases-toolbox-fr-info", text: "No rules yet — add one below." });
     }
     rules.forEach((rule, i) => this.renderCard(root, rule, i));

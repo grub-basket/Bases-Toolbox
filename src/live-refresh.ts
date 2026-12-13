@@ -163,6 +163,7 @@ async function collectScope(plugin: BasesToolboxPlugin): Promise<Scope> {
   }
   for (const base of bases) {
     scope.baseFiles.add(base.path);
+    for (const path of plugin.baseSettings.filesBehind(base.path)) scope.baseFiles.add(path);
     for (const folder of await filterFolders(plugin, base)) scope.deep.add(folder);
   }
   return scope;

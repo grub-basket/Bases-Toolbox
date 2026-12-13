@@ -229,6 +229,12 @@ export interface BasesToolboxSettings {
   liveRefresh: boolean;
   /** Seconds between live-refresh checks. */
   liveRefreshSeconds: number;
+  /** Where settings that belong to one base are kept (base-settings-storage.ts). */
+  baseSettingsStorage: import("./base-settings").StorageMode;
+  /** Vault path of the file used by the "shared" storage place. */
+  baseSettingsSharedPath: string;
+  /** Places whose "found settings from another device" notice was dismissed. */
+  baseSettingsHintDismissed: import("./base-settings").StorageMode[];
 }
 
 export const DEFAULT_SETTINGS: BasesToolboxSettings = {
@@ -272,6 +278,9 @@ export const DEFAULT_SETTINGS: BasesToolboxSettings = {
   propertyOrderExportPath: "property-orders.json",
   liveRefresh: false,
   liveRefreshSeconds: 10,
+  baseSettingsStorage: "plugin",
+  baseSettingsSharedPath: "bases-toolbox-settings.json",
+  baseSettingsHintDismissed: [],
 };
 
 /** A filter condition removed from a .base file, kept so it can be re-enabled. */

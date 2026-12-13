@@ -1,5 +1,6 @@
 import { ButtonComponent, Modal, Notice, Setting, TFile, TFolder, ToggleComponent, normalizePath } from "obsidian";
 import type BasesToolboxPlugin from "./main";
+import { COMPANION_SUFFIX } from "./base-settings";
 import { findKey, isUnsafeKey } from "./scan";
 import { ChangeRecord } from "./types";
 import { attachExtensionSuggest, attachFolderSuggest, attachPropertySuggest } from "./suggest";
@@ -58,6 +59,8 @@ export function companionEligible(file: TFile, exclude: Set<string>, dest: strin
   // Never companion a file DERIVED from a note (e.g. "X.md.edtz" — the Edit
   // History plugin's version file) — companioning derivatives cascades.
   if (file.name.includes(".md.")) return false;
+  // This plugin's own settings files next to a base.
+  if (file.name.endsWith(COMPANION_SUFFIX)) return false;
   if (exclude.has(file.extension.toLowerCase())) return false; // blacklisted
   if (dest && file.path.startsWith(dest + "/")) return false;
   return true;
@@ -78,6 +81,7 @@ export function fileInFolders(file: TFile, folders: string[]): boolean {
 
 /** The configured auto/retroactive scope: whole vault, or specific folders. */
 export function inCompanionScope(plugin: BasesToolboxPlugin, file: TFile): boolean {
+  if (file.path === plugin.settings.baseSettingsSharedPath) return false;
   if (plugin.settings.companionVaultWide) return true;
   return fileInFolders(file, parseFolders(plugin.settings.companionFolders));
 }
@@ -268,6 +272,7 @@ export class CompanionNotesModal extends Modal {
     this.plans = [];
     for (const file of this.app.vault.getFiles()) {
       if (!companionEligible(file, exclude, dest)) continue;
+      if (file.path === this.plugin.settings.baseSettingsSharedPath) continue;
       if (!vaultWide && !fileInFolders(file, folders)) continue;
       const companionPath = companionPathFor(file, dest);
       this.plans.push({

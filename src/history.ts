@@ -73,7 +73,12 @@ async function revertSnapshots(
     // Per-snapshot try/catch so one failure doesn't abort the rest of the revert.
     try {
       if (existing instanceof TFile) {
-        await vault.modify(existing, snap.content);
+        if (existing.extension === "base") {
+          // Put the base back, but keep the settings stored inside it current.
+          await vault.process(existing, (now) => plugin.baseSettings.keepSettingsIn(now, snap.content));
+        } else {
+          await vault.modify(existing, snap.content);
+        }
       } else {
         // removed note, or kept note moved/deleted since — recreate at its path.
         await ensureFolder(snap.path);

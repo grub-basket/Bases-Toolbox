@@ -1,5 +1,8 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting, TFile, WorkspaceLeaf, debounce, setIcon } from "obsidian";
 import { AllowedValuesAuditModal, anyPinViolations, installAllowedValuePicker } from "./allowed-values";
+import { FlatSettings, STORAGE_MODES, StorageMode } from "./base-settings";
+import { BaseSettingsStorageModal, renderBaseSettingsSection, renderStorageStatus } from "./base-settings-modal";
+import { BaseSettingsStorage, checkSharedPath } from "./base-settings-storage";
 import { openBulkEdit } from "./bulk-edit";
 import {
   CompanionNotesModal,
@@ -110,6 +113,8 @@ export default class BasesToolboxPlugin extends Plugin {
   history: HistoryEntry[] = [];
   disabledFilters: Record<string, DisabledFilter[]> = {};
   propertyCache: PropertyCache = new PropertyCache(this.app);
+  /** Loads and saves settings that belong to one base, wherever the user keeps them. */
+  baseSettings: BaseSettingsStorage = new BaseSettingsStorage(this);
   /** Debounced re-decorate, set by installConditionalFormatting. */
   refreshConditionalFormatting?: () => void;
   /** Restarts the live-refresh timer after its settings change. Set by installLiveRefresh. */
@@ -138,6 +143,7 @@ export default class BasesToolboxPlugin extends Plugin {
     installKanbanButtons(this);
     installStashpadLinks(this);
     installLiveRefresh(this);
+    this.baseSettings.install();
 
     const dirty = () => this.propertyCache.markDirty();
     this.registerEvent(this.app.metadataCache.on("changed", dirty));
@@ -469,6 +475,12 @@ export default class BasesToolboxPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "choose-base-settings-storage",
+      name: "Choose where base settings are stored",
+      callback: () => this.openBaseSettingsStorage(),
+    });
+
+    this.addCommand({
       id: "open-launcher",
       name: "Open launcher",
       callback: () => void openLauncher(this),
@@ -493,6 +505,102 @@ export default class BasesToolboxPlugin extends Plugin {
         this.refreshConditionalFormatting?.();
       })
       .catch((e) => console.error("[Bases Toolbox] Plugin data failed to load.", e));
+  }
+
+  /** Saves and reads of the plugin's own files, one at a time. */
+  private fileQueue: Promise<unknown> = Promise.resolve();
+
+  private oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.fileQueue.then(work);
+    this.fileQueue = run.catch(() => undefined); // the caller gets the error
+    return run;
+  }
+
+  /**
+   * Base settings as the plugin's own files hold them right now, and as they
+   * were when last read or written here. Null if a file is only half there, as
+   * it can be while another device is still copying it.
+   */
+  readBaseSettingsFiles(): ReturnType<BasesToolboxPlugin["peekBaseSettings"]> {
+    return this.oneAtATime(() => this.peekBaseSettings());
+  }
+
+  private async peekBaseSettings(): Promise<{
+    before: FlatSettings;
+    disk: FlatSettings;
+    changed: boolean;
+    hasRules: boolean;
+  } | null> {
+    const blank = (): FlatSettings => ({ formatRules: [], readOnlyBases: [], disabledFilters: {} });
+    const before = blank();
+    const disk = blank();
+    const found = new Map<string, string>();
+    /** Copies one file's contents into `into`. */
+    const put = (into: FlatSettings, key: string, data: Record<string, unknown>) => {
+      if (key === FILTERS_REL) into.disabledFilters = data as unknown as FlatSettings["disabledFilters"];
+      if (Array.isArray(data.formatRules)) into.formatRules = data.formatRules as FlatSettings["formatRules"];
+      if (Array.isArray(data.readOnlyBases)) into.readOnlyBases = data.readOnlyBases as string[];
+    };
+    const files = SETTINGS_BUCKETS.filter((b) => b.fields.includes("formatRules") || b.fields.includes("readOnlyBases"));
+    try {
+      for (const { key, rel } of [...files, { key: FILTERS_REL, rel: FILTERS_REL }]) {
+        const saved = await this.bucketStore(rel).peek();
+        if (saved) found.set(key, JSON.stringify(saved));
+      }
+    } catch {
+      return null;
+    }
+    let changed = false;
+    for (const key of [...files.map((b) => b.key), FILTERS_REL]) {
+      const was = this.bucketClean.get(key);
+      const now = found.get(key) ?? was; // a file that isn't there yet says nothing
+      if (was !== undefined) put(before, key, JSON.parse(was) as Record<string, unknown>);
+      if (now !== undefined) put(disk, key, JSON.parse(now) as Record<string, unknown>);
+      if (now === undefined || now === was) continue;
+      changed = true;
+      this.bucketClean.set(key, now);
+    }
+    return { before, disk, changed, hasRules: found.has("cf") };
+  }
+
+  /** An edit is waiting for a half-copied file to become readable. */
+  private heldBack = false;
+
+  /** Until when the plugin's files may still be arriving from another device. */
+  private followingUntil = 0;
+
+  /** Called after following a switch made on another device: its files can arrive late, in any order. */
+  expectSyncedFiles(): void {
+    this.followingUntil = Date.now() + 10 * 60_000;
+    for (const seconds of [3, 15, 60, 180, 605]) {
+      const timer = window.setTimeout(() => {
+        void this.oneAtATime(() => this.catchUp()).then((r) =>
+          r === "changed" || this.heldBack ? this.savePluginData() : undefined
+        );
+      }, seconds * 1000);
+      this.register(() => window.clearTimeout(timer));
+    }
+  }
+
+  /** Takes in base settings that reached the plugin's files since we last looked. */
+  private async catchUp(): Promise<"same" | "changed" | "unreadable"> {
+    const read = await this.peekBaseSettings();
+    if (!read) return "unreadable";
+    if (!read.changed) return "same";
+    this.baseSettings.absorb(read.before, read.disk);
+    return "changed";
+  }
+
+  /** Plugin settings were changed on disk, usually by sync. */
+  async onExternalSettingsChange(): Promise<void> {
+    await this.dataReady;
+    const data = (await this.loadData()) as Partial<PluginData> | null;
+    const mode = data?.settings?.baseSettingsStorage;
+    if (!mode || !STORAGE_MODES.includes(mode)) return;
+    // Follow a move made on another device, rather than writing our old choice
+    // back over it with the next save.
+    const path = checkSharedPath(String(data?.settings?.baseSettingsSharedPath ?? ""), this.app.vault.configDir);
+    await this.baseSettings.adopt(mode, "path" in path ? path.path : this.baseSettings.sharedPath);
   }
 
   onunload(): void {
@@ -681,6 +789,12 @@ export default class BasesToolboxPlugin extends Plugin {
       this.settings.propertyOrderExportPath = DEFAULT_SETTINGS.propertyOrderExportPath;
     }
 
+    if (!STORAGE_MODES.includes(this.settings.baseSettingsStorage)) this.settings.baseSettingsStorage = "plugin";
+    const shared = checkSharedPath(String(this.settings.baseSettingsSharedPath ?? ""), this.app.vault.configDir);
+    this.settings.baseSettingsSharedPath = "path" in shared ? shared.path : DEFAULT_SETTINGS.baseSettingsSharedPath;
+    const dismissed: unknown = this.settings.baseSettingsHintDismissed;
+    this.settings.baseSettingsHintDismissed = STORAGE_MODES.filter((m) => Array.isArray(dismissed) && dismissed.includes(m));
+
     // Migrate the duplicate-finder exclude list from its old string[] shape to
     // FolderScope[]. Old entries excluded a folder AND its subfolders, so
     // recursive:true preserves behaviour.
@@ -731,7 +845,10 @@ export default class BasesToolboxPlugin extends Plugin {
       } else if (b.fields.some((f) => legacySettings[f] !== undefined)) {
         migrateBuckets = true;
       }
-      this.bucketClean.set(b.key, JSON.stringify(this.bucketPayload(b)));
+      // What the FILE holds, so settings that now live with their bases get
+      // cleaned out of it on the next save.
+      const onDisk = this.settings as unknown as Record<string, unknown>;
+      this.bucketClean.set(b.key, JSON.stringify(Object.fromEntries(b.fields.map((f) => [f, onDisk[f]]))));
     }
     const filtersStore = this.bucketStore(FILTERS_REL);
     if (await filtersStore.exists()) {
@@ -777,9 +894,14 @@ export default class BasesToolboxPlugin extends Plugin {
     return s;
   }
 
-  /** The slice of settings that a bucket owns. */
+  openBaseSettingsStorage(preselect?: StorageMode): void {
+    new BaseSettingsStorageModal(this, preselect).open();
+  }
+
+  /** The slice of settings that a bucket owns. Settings kept with the bases
+   * themselves are left out (see BaseSettingsStorage.pluginShare). */
   private bucketPayload(b: SettingsBucket): Record<string, unknown> {
-    const src = this.settings as unknown as Record<string, unknown>;
+    const src = { ...this.settings, ...this.baseSettings.pluginShare() } as unknown as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     for (const f of b.fields) out[f] = src[f];
     return out;
@@ -795,12 +917,22 @@ export default class BasesToolboxPlugin extends Plugin {
    */
   async savePluginData(): Promise<void> {
     await this.dataReady; // never let an early save write defaults over real data
+    // First, so a setting leaving the plugin's files is already noted elsewhere.
+    await this.baseSettings.noteChanges();
     return this.writePluginData();
   }
 
   /** The actual write. Load-time migrations call this directly — they run
    * INSIDE dataReady and would deadlock waiting on themselves. */
-  private async writePluginData(): Promise<void> {
+  private writePluginData(): Promise<void> {
+    return this.oneAtATime(() => this.writeFiles());
+  }
+
+  private filtersPayload(): Record<string, unknown> {
+    return (this.baseSettings.pluginShare()?.disabledFilters ?? this.disabledFilters) as unknown as Record<string, unknown>;
+  }
+
+  private async writeFiles(): Promise<void> {
     const bucketFields = new Set(SETTINGS_BUCKETS.flatMap((b) => b.fields));
     const core: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(this.settings as unknown as Record<string, unknown>)) {
@@ -808,18 +940,22 @@ export default class BasesToolboxPlugin extends Plugin {
     }
     await this.saveData({ settings: core } as unknown as PluginData);
 
+    // Don't write over settings that are still arriving from another device.
+    const hold = Date.now() < this.followingUntil && (await this.catchUp()) === "unreadable";
+    this.heldBack = hold;
     for (const b of SETTINGS_BUCKETS) {
+      if (hold && b.fields.some((f) => f === "formatRules" || f === "readOnlyBases")) continue;
       const payload = this.bucketPayload(b);
       const json = JSON.stringify(payload);
       if (this.bucketClean.get(b.key) === json) continue;
-      await this.bucketStore(b.rel).save(payload);
+      // A copy: typing goes on while this is being written.
+      await this.bucketStore(b.rel).save(JSON.parse(json) as Record<string, unknown>);
       this.bucketClean.set(b.key, json);
     }
-    const filtersJson = JSON.stringify(this.disabledFilters);
-    if (this.bucketClean.get(FILTERS_REL) !== filtersJson) {
-      await this.bucketStore(FILTERS_REL).save(
-        this.disabledFilters as unknown as Record<string, unknown>
-      );
+    const filters = this.filtersPayload();
+    const filtersJson = JSON.stringify(filters);
+    if (!hold && this.bucketClean.get(FILTERS_REL) !== filtersJson) {
+      await this.bucketStore(FILTERS_REL).save(JSON.parse(filtersJson) as Record<string, unknown>);
       this.bucketClean.set(FILTERS_REL, filtersJson);
     }
   }
@@ -847,7 +983,16 @@ export default class BasesToolboxPlugin extends Plugin {
    * re-rendering would steal focus). Debounced so per-keystroke edits don't thrash
    * the heavier settings re-render.
    */
-  refreshCfUi = debounce((origin: "settings" | "panel"): void => {
+  refreshCfUi(origin: "settings" | "panel" | "storage"): void {
+    // Rules that arrived from a file change both editors. A keystroke right
+    // after must not cancel that by replacing the pending call.
+    if (origin === "storage") this.cfUiStale = true;
+    this.refreshCfUiSoon(origin);
+  }
+  private cfUiStale = false;
+  private refreshCfUiSoon = debounce((by: "settings" | "panel" | "storage"): void => {
+    const origin = this.cfUiStale ? "storage" : by;
+    this.cfUiStale = false;
     if (origin !== "settings") this.settingTab?.refreshIfOpen();
     if (origin !== "panel") {
       for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CONDITIONAL_FORMAT)) {
@@ -1221,6 +1366,8 @@ class BasesToolboxSettingTab extends PluginSettingTab {
         });
     }
 
+    renderBaseSettingsSection(this.plugin, containerEl);
+
     new Setting(containerEl)
       .setName("Read-only bases")
       .setDesc("Lock bases so their cells can't be edited (guards against accidental edits/deletes). Links and the date-picker stay clickable.")
@@ -1432,6 +1579,7 @@ class BasesToolboxSettingTab extends PluginSettingTab {
           ["Bulk edit base results", "Set, append to, remove from, or clear a property across every note the open base returns — after its filters and search — in one action. To change a property everywhere in the vault instead, use Find and replace."],
           ["Zoom into focused cell", "Opens a large editor for the Bases cell you're on, for comfortable editing of long values."],
           ["Audit aliased internal links in properties", "Finds property values whose internal links use aliases ([[Note|Alias]]) and groups them by target, flagging any note that's shown more than one way (different aliases, or aliased in some values and plain in others) — the ones worth standardizing. Read-only."],
+          ["Choose where base settings are stored", "Settings that belong to one base (color rules limited to certain sheets, switched-off filters, read-only) can live in four places: plugin data (the default), inside each .base file, in a small file next to each base, or in one file in the vault. The last three travel with your notes, so they reach your other devices even if plugin settings aren't synced. Switch any time: it shows what will move first, shows progress, and keeps a backup. Color rules for all sheets stay in plugin data unless you pick one file in the vault. Also under Settings → Where base settings are stored."],
           ["Check open bases for changes on disk", "Re-reads the notes your open bases show, and picks up new notes in their folders, for vaults on a network drive or synced folder where other people's edits otherwise only show after a restart. Settings → Live refresh does this automatically every few seconds. Desktop only."],
           ["Toggle base filters", "Temporarily disable (and later re-enable) a base's filters without editing the .base file."],
           ["Open Stashpad notes in Stashpad", "A setting, not a command. With it on, clicking a note in a base that lives in a Stashpad folder opens it in the Stashpad view (keeping its place in the tree) rather than the plain editor; Cmd/Ctrl-click and middle-click do the same in a new tab. Only notes with a Stashpad id are redirected, so author files and anything outside a Stashpad folder open as usual. Off by default; needs the Stashpad plugin."],
@@ -1518,8 +1666,9 @@ class BasesToolboxSettingTab extends PluginSettingTab {
       );
 
     const rules = this.plugin.settings.formatRules;
+    renderStorageStatus(this.plugin, containerEl);
     const list = containerEl.createDiv({ cls: "bases-toolbox-cf-list" });
-    if (!rules.length) {
+    if (!rules.length && this.plugin.baseSettings.loaded) {
       list.createDiv({ cls: "bases-toolbox-fr-info", text: "No rules yet — add one below." });
     }
     rules.forEach((rule, i) => this.renderRuleRow(list, rule, i));

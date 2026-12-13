@@ -217,10 +217,14 @@ export class FilterToggleModal extends Modal {
   private async rewriteBase(
     mutate: (doc: Record<string, unknown>) => boolean
   ): Promise<boolean> {
-    const raw = await this.app.vault.read(this.file);
-    const doc = (parseYaml(raw) ?? {}) as Record<string, unknown>;
-    if (!mutate(doc)) return false;
-    await this.app.vault.modify(this.file, stringifyYaml(doc));
-    return true;
+    // Read and write in one step: the settings kept inside the same file are
+    // saved separately, and must not be overwritten with an older copy.
+    let applied = false;
+    await this.app.vault.process(this.file, (raw) => {
+      const doc = (parseYaml(raw) ?? {}) as Record<string, unknown>;
+      applied = mutate(doc);
+      return applied ? stringifyYaml(doc) : raw;
+    });
+    return applied;
   }
 }

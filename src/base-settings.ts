@@ -1,0 +1,455 @@
+import type { FormatOp, FormatRule, FormatScope } from "./conditional-format";
+import type { DisabledFilter } from "./types";
+
+/**
+ * Base-specific settings as DATA: what one base owns, and how the plugin's flat
+ * in-memory settings split into per-base pieces and back. No Obsidian imports,
+ * so the logic can be exercised on its own.
+ *
+ * The rest of the plugin keeps reading `settings.formatRules`,
+ * `settings.readOnlyBases` and `disabledFilters` exactly as before; only where
+ * they are PERSISTED depends on the storage mode (see base-settings-storage.ts).
+ */
+
+/** Where base-specific settings are kept. */
+export type StorageMode = "plugin" | "base" | "companion" | "shared";
+export const STORAGE_MODES: StorageMode[] = ["plugin", "base", "companion", "shared"];
+
+/** Top-level key used inside a `.base` file. Obsidian keeps keys it doesn't know. */
+export const BASE_KEY = "basesToolbox";
+/** `Projects.base` → `Projects.base-toolbox.json`, in the same folder. */
+export const COMPANION_SUFFIX = ".base-toolbox.json";
+export const DEFAULT_SHARED_PATH = "bases-toolbox-settings.json";
+export const CONFIG_VERSION = 1;
+
+/** Pseudo base path holding the rules that apply to every base. */
+export const ALL_BASES = "*";
+
+/** A rule as stored with a base: the base is implied, so `bases` is dropped. */
+export type StoredRule = Omit<FormatRule, "bases">;
+
+/** Everything one base owns. */
+export interface BaseConfig {
+  version: number;
+  readOnly?: boolean;
+  formatRules?: StoredRule[];
+  disabledFilters?: DisabledFilter[];
+}
+
+/** The slice of plugin state that base-specific settings live in. */
+export interface FlatSettings {
+  formatRules: FormatRule[];
+  readOnlyBases: string[];
+  disabledFilters: Record<string, DisabledFilter[]>;
+}
+
+export type ConfigMap = Map<string, BaseConfig>;
+
+/** Thrown for content we must not overwrite (broken, or from a newer version). */
+export class UnreadableConfigError extends Error {}
+
+/* ---------- reading untrusted content ---------- */
+
+const OPS: ReadonlySet<string> = new Set<FormatOp>([
+  "equals",
+  "not-equals",
+  "contains",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+  "empty",
+  "not-empty",
+  "duplicated",
+]);
+const COLORS: ReadonlySet<string> = new Set([
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "cyan",
+  "blue",
+  "purple",
+  "pink",
+  "custom",
+]);
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+const asText = (v: unknown): string =>
+  typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : "";
+
+/** Fixed key order, so equal rules always serialise to equal text. */
+function storedRule(r: FormatRule | StoredRule): StoredRule {
+  return {
+    id: r.id,
+    ...(r.name ? { name: r.name } : {}),
+    property: r.property,
+    op: r.op,
+    value: r.value,
+    color: r.color,
+    ...(r.customColor ? { customColor: r.customColor } : {}),
+    scope: r.scope ?? "row",
+    enabled: r.enabled,
+    ...(r.order !== undefined ? { order: r.order } : {}),
+  };
+}
+
+/** Throws on a rule it can't use: skipping it would erase it on the next save. */
+function readRule(raw: unknown, index: number): StoredRule {
+  if (!isObject(raw)) throw new UnreadableConfigError(`color rule ${index + 1} isn't in a form this plugin knows`);
+  const op = asText(raw.op);
+  const property = asText(raw.property);
+  if (!OPS.has(op)) throw new UnreadableConfigError(`color rule ${index + 1} has an unknown operator, “${op}”`);
+  const color = asText(raw.color);
+  const custom = asText(raw.customColor);
+  return storedRule({
+    id: asText(raw.id) || `rule-${index + 1}-${property}`,
+    name: asText(raw.name) || undefined,
+    property,
+    op: op as FormatOp,
+    value: asText(raw.value),
+    color: COLORS.has(color) ? color : "yellow",
+    customColor: /^#[0-9a-fA-F]{6}$/.test(custom) ? custom : undefined,
+    scope: (raw.scope === "cell" ? "cell" : "row") as FormatScope,
+    enabled: raw.enabled !== false,
+    order: typeof raw.order === "number" && Number.isFinite(raw.order) ? raw.order : undefined,
+  });
+}
+
+function readFilter(raw: unknown, index: number): DisabledFilter {
+  if (!isObject(raw) || typeof raw.text !== "string" || !raw.text) {
+    throw new UnreadableConfigError(`switched-off filter ${index + 1} has no text`);
+  }
+  return { text: raw.text, conj: raw.conj === "or" ? "or" : "and", scope: asText(raw.scope) };
+}
+
+/**
+ * Validates a config that came from a file (synced, shared or hand-edited).
+ * Undefined means "nothing stored". Throws rather than guessing when the
+ * content isn't ours to rewrite.
+ */
+export function readConfig(raw: unknown): BaseConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isObject(raw)) throw new UnreadableConfigError("the settings aren't in a form this plugin knows");
+  if (typeof raw.version === "number" && raw.version > CONFIG_VERSION) {
+    throw new UnreadableConfigError("saved by a newer version of Bases Toolbox");
+  }
+  for (const key of ["formatRules", "disabledFilters"]) {
+    if (raw[key] !== undefined && raw[key] !== null && !Array.isArray(raw[key])) {
+      throw new UnreadableConfigError(`“${key}” should be a list`);
+    }
+  }
+  const rules = ((raw.formatRules ?? []) as unknown[]).map(readRule);
+  const filters = ((raw.disabledFilters ?? []) as unknown[]).map(readFilter);
+  const config = makeConfig(raw.readOnly === true, rules, filters);
+  return isEmptyConfig(config) ? undefined : config;
+}
+
+function makeConfig(readOnly: boolean, rules: StoredRule[], filters: DisabledFilter[]): BaseConfig {
+  return {
+    version: CONFIG_VERSION,
+    ...(readOnly ? { readOnly: true } : {}),
+    ...(rules.length ? { formatRules: rules } : {}),
+    ...(filters.length ? { disabledFilters: filters } : {}),
+  };
+}
+
+export const isEmptyConfig = (c: BaseConfig): boolean =>
+  !c.readOnly && !c.formatRules?.length && !c.disabledFilters?.length;
+
+/** Comparable text for a config ("" = nothing stored). */
+export const configKey = (c: BaseConfig | null | undefined): string =>
+  !c || isEmptyConfig(c) ? "" : JSON.stringify(c);
+
+/* ---------- flat settings ↔ per-base configs ---------- */
+
+/**
+ * Numbers rules by position so their order survives being split across files
+ * (the first matching rule wins, so order matters). Keeps every number that
+ * still fits; moving one rule renumbers one rule, not all of them.
+ */
+export function numberRules(rules: FormatRule[]): void {
+  let prev = -Infinity;
+  rules.forEach((rule, i) => {
+    const next = rules[i + 1]?.order;
+    const roomBelowNext = next !== undefined && next > prev;
+    const fits = rule.order !== undefined && rule.order > prev;
+    if (!fits || (roomBelowNext && rule.order! >= next)) {
+      if (roomBelowNext) {
+        const mid = prev === -Infinity ? next - 1 : (prev + next) / 2;
+        // Numbers can run out of precision after very many moves in one spot.
+        rule.order = mid > prev && mid < next ? mid : prev + 1;
+      } else {
+        rule.order = prev === -Infinity ? 1 : Math.floor(prev) + 1;
+      }
+    }
+    prev = rule.order!;
+  });
+}
+
+/** For comparing settings whatever order their fields are in, and however rules are numbered. */
+export function canonical(value: unknown): string {
+  return (
+    JSON.stringify(value, (_key, v: unknown) => {
+      if (Array.isArray(v)) return v.length ? (v as unknown[]) : undefined;
+      if (!isObject(v)) return v;
+      return Object.fromEntries(
+        Object.keys(v)
+          .filter((k) => k !== "order")
+          .sort()
+          .map((k) => [k, v[k]])
+      );
+    }) ?? ""
+  );
+}
+
+/**
+ * The file's settings with our own edits applied on top. `before` is what the
+ * file held when we last read or wrote it, so `mine` against `before` is
+ * exactly what was added, changed or removed here.
+ */
+export function applyEdits(before: FlatSettings, mine: FlatSettings, disk: FlatSettings): FlatSettings {
+  const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
+  const byId = (rules: FormatRule[]) => new Map(rules.map((r) => [r.id, r]));
+
+  let formatRules: FormatRule[];
+  if (same(disk.formatRules, before.formatRules)) formatRules = [...mine.formatRules];
+  else if (same(mine.formatRules, before.formatRules)) formatRules = [...disk.formatRules];
+  else {
+    const was = byId(before.formatRules);
+    const ours = byId(mine.formatRules);
+    const edited = (r: FormatRule) => was.has(r.id) && !same(r, was.get(r.id));
+    formatRules = [];
+    for (const r of disk.formatRules) {
+      const own = ours.get(r.id);
+      if (own) formatRules.push(edited(own) ? own : r);
+      else if (!was.has(r.id)) formatRules.push(r); // otherwise it was deleted here
+    }
+    // Rules added here, or edited here and deleted there, go after the rule
+    // they follow in our list.
+    const placed = new Set(formatRules.map((r) => r.id));
+    mine.formatRules.forEach((r, i) => {
+      if (placed.has(r.id) || (was.has(r.id) && !edited(r))) return;
+      let at = 0;
+      for (let k = i - 1; k >= 0 && !at; k--) at = formatRules.findIndex((x) => x.id === mine.formatRules[k].id) + 1;
+      formatRules.splice(at, 0, r);
+      placed.add(r.id);
+    });
+  }
+
+  const added = mine.readOnlyBases.filter((p) => !before.readOnlyBases.includes(p));
+  const removed = before.readOnlyBases.filter((p) => !mine.readOnlyBases.includes(p));
+  const readOnlyBases = [...new Set([...disk.readOnlyBases, ...added])].filter((p) => !removed.includes(p));
+
+  const disabledFilters = { ...disk.disabledFilters };
+  for (const path of new Set([...Object.keys(before.disabledFilters), ...Object.keys(mine.disabledFilters)])) {
+    if (same(mine.disabledFilters[path], before.disabledFilters[path])) continue;
+    if (mine.disabledFilters[path]) disabledFilters[path] = mine.disabledFilters[path];
+    else delete disabledFilters[path];
+  }
+  return { formatRules, readOnlyBases, disabledFilters };
+}
+
+/** What each base owns. Rules for all bases land under ALL_BASES. */
+export function splitByBase(flat: FlatSettings): ConfigMap {
+  const rules = new Map<string, StoredRule[]>();
+  for (const rule of flat.formatRules) {
+    for (const path of rule.bases?.length ? new Set(rule.bases) : [ALL_BASES]) {
+      const list = rules.get(path) ?? [];
+      list.push(storedRule(rule));
+      rules.set(path, list);
+    }
+  }
+  const readOnly = new Set(flat.readOnlyBases);
+  const out: ConfigMap = new Map();
+  for (const path of new Set([...rules.keys(), ...readOnly, ...Object.keys(flat.disabledFilters)])) {
+    const config = makeConfig(
+      readOnly.has(path),
+      rules.get(path) ?? [],
+      (flat.disabledFilters[path] ?? []).map((f) => ({ text: f.text, conj: f.conj, scope: f.scope }))
+    );
+    if (!isEmptyConfig(config)) out.set(path, config);
+  }
+  return out;
+}
+
+const rootId = (id: string): string => id.replace(/~\d+$/, "");
+const ruleContent = (r: StoredRule): string => JSON.stringify({ ...r, id: "", order: 0 });
+
+/**
+ * The inverse of splitByBase. One rule stored with several bases comes back as
+ * one rule listing them. If the copies differ (one base was edited elsewhere),
+ * they come back as separate rules so neither version is lost.
+ */
+export function joinBases(configs: ConfigMap): FlatSettings {
+  interface Group {
+    rule: StoredRule;
+    content: string;
+    order: number;
+    paths: string[];
+  }
+  const groups: Group[] = [];
+  const byRoot = new Map<string, Group[]>();
+  const readOnlyBases: string[] = [];
+  const disabledFilters: Record<string, DisabledFilter[]> = {};
+
+  for (const path of [...configs.keys()].sort()) {
+    const config = configs.get(path)!;
+    if (path !== ALL_BASES) {
+      if (config.readOnly) readOnlyBases.push(path);
+      if (config.disabledFilters?.length) disabledFilters[path] = config.disabledFilters.map((f) => ({ ...f }));
+    }
+    let last = 0;
+    for (const rule of config.formatRules ?? []) {
+      const order = rule.order ?? last;
+      last = order;
+      const root = rootId(rule.id);
+      const content = ruleContent(rule);
+      const siblings = byRoot.get(root) ?? [];
+      const match = siblings.find(
+        (g) =>
+          g.content === content &&
+          !g.paths.includes(path) &&
+          (path === ALL_BASES) === (g.paths[0] === ALL_BASES)
+      );
+      if (match) {
+        match.paths.push(path);
+        continue;
+      }
+      const group: Group = { rule, content, order, paths: [path] };
+      siblings.push(group);
+      byRoot.set(root, siblings);
+      groups.push(group);
+    }
+  }
+
+  for (const [root, siblings] of byRoot) {
+    siblings.forEach((g, i) => (g.rule = { ...g.rule, id: i === 0 ? root : `${root}~${i + 1}` }));
+  }
+  groups.sort((a, b) => a.order - b.order);
+  return {
+    formatRules: groups.map((g) => ({
+      ...g.rule,
+      ...(g.paths[0] === ALL_BASES ? {} : { bases: g.paths }),
+    })),
+    readOnlyBases,
+    disabledFilters,
+  };
+}
+
+/**
+ * Both configs in one. Where they hold the same rule, `preferred` wins; a rule
+ * set up separately on two devices (same condition and colour) is kept once.
+ */
+export function combineConfigs(preferred: BaseConfig | undefined, other: BaseConfig | undefined): BaseConfig | undefined {
+  if (!preferred || !other) return preferred ?? other;
+  const look = (r: StoredRule) => ruleContent({ ...r, name: undefined, enabled: true });
+  const ids = new Set(preferred.formatRules?.map((r) => rootId(r.id)));
+  const looks = new Set(preferred.formatRules?.map(look));
+  const filterKey = (f: DisabledFilter) => JSON.stringify([f.scope, f.conj, f.text]);
+  const filters = new Set(preferred.disabledFilters?.map(filterKey));
+  return makeConfig(
+    !!preferred.readOnly || !!other.readOnly,
+    [
+      ...(preferred.formatRules ?? []),
+      ...(other.formatRules ?? []).filter((r) => !ids.has(rootId(r.id)) && !looks.has(look(r))),
+    ],
+    [
+      ...(preferred.disabledFilters ?? []),
+      ...(other.disabledFilters ?? []).filter((f) => !filters.has(filterKey(f))),
+    ]
+  );
+}
+
+/** What to do for a base that has settings here AND in the place being moved to. */
+export type MergeStrategy = "combine" | "theirs" | "mine";
+
+/** Every base found in either place is kept; the strategy only settles overlaps. */
+export function mergeForMove(mine: ConfigMap, theirs: ConfigMap, strategy: MergeStrategy): ConfigMap {
+  const out: ConfigMap = new Map(mine);
+  for (const [path, config] of theirs) {
+    const own = mine.get(path);
+    if (!own || strategy === "theirs") out.set(path, config);
+    else if (strategy === "combine") out.set(path, combineConfigs(config, own)!);
+  }
+  return out;
+}
+
+/* ---------- inside a .base file ---------- */
+
+export interface Yaml {
+  parse(text: string): unknown;
+  stringify(value: unknown): string;
+}
+
+/** The parsed document, or throws UnreadableConfigError. */
+function parseBase(raw: string, yaml: Yaml): Record<string, unknown> {
+  let doc: unknown;
+  try {
+    doc = yaml.parse(raw);
+  } catch {
+    throw new UnreadableConfigError("the .base file has a formatting error");
+  }
+  if (doc === null || doc === undefined || doc === "") return {};
+  if (!isObject(doc)) throw new UnreadableConfigError("the .base file has a formatting error");
+  return doc;
+}
+
+/** The untouched value under our key, whatever it is. */
+export const rawBlock = (raw: string, yaml: Yaml): unknown => parseBase(raw, yaml)[BASE_KEY];
+
+function sortKeys(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(sortKeys);
+  if (!isObject(v)) return v;
+  return Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])]));
+}
+const sameData = (a: unknown, b: unknown): boolean =>
+  JSON.stringify(sortKeys(a)) === JSON.stringify(sortKeys(b));
+
+/**
+ * Returns the `.base` text with our block set (or removed when `value` is
+ * null/undefined). Only our lines change, so comments and formatting elsewhere
+ * survive. If that can't be done cleanly the whole file is re-written from its
+ * parsed data, which is what Obsidian itself does on every save.
+ */
+export function setBlock(raw: string, value: unknown, yaml: Yaml): string {
+  const doc = parseBase(raw, yaml);
+  const want: Record<string, unknown> = { ...doc };
+  const remove = value === null || value === undefined;
+  if (remove) delete want[BASE_KEY];
+  else want[BASE_KEY] = value;
+  if (sameData(doc, want)) return raw;
+
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.split(/\r?\n/);
+  const block = remove ? [] : yaml.stringify({ [BASE_KEY]: value }).trimEnd().split("\n");
+  const start = lines.findIndex((l) => l.startsWith(`${BASE_KEY}:`));
+  if (start >= 0) {
+    let end = start + 1;
+    while (end < lines.length && !/^\S/.test(lines[end])) end++;
+    while (end > start + 1 && lines[end - 1].trim() === "") end--; // keep blank lines after it
+    lines.splice(start, end - start, ...block);
+  } else {
+    while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+    lines.push(...block, "");
+  }
+  const text = lines.join(eol);
+  try {
+    const back = yaml.parse(text) ?? {};
+    if (sameData(back, want)) return text;
+  } catch {
+    /* fall through to a full rewrite */
+  }
+  return Object.keys(want).length ? yaml.stringify(want) : "";
+}
+
+/* ---------- paths ---------- */
+
+export const companionPathForBase = (basePath: string): string =>
+  basePath.replace(/\.base$/i, "") + COMPANION_SUFFIX;
+
+/** The base a companion file belongs to, or null if the path isn't one. */
+export const baseForCompanionPath = (path: string): string | null =>
+  path.endsWith(COMPANION_SUFFIX) ? `${path.slice(0, -COMPANION_SUFFIX.length)}.base` : null;

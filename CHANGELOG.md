@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Bases Toolbox, newest first.
 
+## 0.1.77
+- **Choose where a base's settings are stored, so they can sync with your notes.** Color rules limited to certain bases, switched-off filters and read-only can now live in four places: plugin data (as before, and still the default), inside each `.base` file, in a small `.base-toolbox.json` file next to each base, or in one file anywhere in your vault. You can switch between them at any time. The dialog shows what will move, shows progress, checks the new copies before clearing the old ones, and saves a backup first. A status line shows when settings are saving, when they were saved, and any base that had a problem. Requested in [issue #4](https://github.com/grub-basket/Bases-Toolbox/issues/4).
+- **Renaming or moving a base keeps its settings.** Color rules limited to a base, its switched-off filters and its read-only setting used to stay attached to the old name.
+
 ## 0.1.76
 - **Export to CSV → From a base fills in formula columns and gives the exact rows.** Exporting a view now runs it, so every column comes out as its table shows it, formulas and backlinks included, and only the notes the view's filters let through are exported. It used to leave formula columns blank and, for views that filter on more than folders, export every note in those folders. The base opens in a tab for a moment while this happens, then you're returned to where you were.
 

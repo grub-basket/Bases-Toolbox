@@ -51,6 +51,14 @@ export class JsonStore<T> {
     }
   }
 
+  /** The saved value, or undefined if there's no file. Throws if it can't be read, and never moves it. */
+  async peek(): Promise<T | undefined> {
+    if (!(await this.adapter.exists(this.path))) return undefined;
+    const env = JSON.parse(await this.adapter.read(this.path)) as Envelope<T> | null;
+    if (!env || typeof env !== "object" || !env.data) throw new Error(`${this.rel} isn't complete`);
+    return env.data;
+  }
+
   /** Never throws — a missing or broken file degrades to the default. */
   async load(): Promise<T> {
     try {
