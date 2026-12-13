@@ -350,16 +350,33 @@ export function configFromKey(key: string | undefined): BaseConfig | undefined {
  */
 function alignByContent(rules: StoredRule[], baseline: StoredRule[]): StoredRule[] {
   const key = (r: StoredRule) => canonical({ ...storedRule(r), id: "", order: undefined });
-  const used = new Set(rules.map((r) => r.id));
-  return rules.map((r) => {
-    const own = baseline.find((b) => b.id === r.id);
-    if (own && key(own) === key(r)) return r;
-    const was = baseline.find((b) => !used.has(b.id) && rootId(b.id) === rootId(r.id) && key(b) === key(r));
-    if (!was) return r;
-    used.delete(r.id);
-    used.add(was.id);
-    return { ...r, id: was.id };
+  const ids: (string | undefined)[] = rules.map(() => undefined);
+  const taken = new Set<string>();
+  const give = (i: number, id: string) => {
+    ids[i] = id;
+    taken.add(id);
+  };
+  // Same id, same content first; then same content under a sibling's id.
+  rules.forEach((r, i) => {
+    const b = baseline.find((x) => x.id === r.id);
+    if (b && !taken.has(b.id) && key(b) === key(r)) give(i, b.id);
   });
+  rules.forEach((r, i) => {
+    if (ids[i]) return;
+    const b = baseline.find((x) => !taken.has(x.id) && rootId(x.id) === rootId(r.id) && key(x) === key(r));
+    if (b) give(i, b.id);
+  });
+  // The rest keep their id (an edit of that rule) unless another rule here
+  // turned out to be that rule unchanged; then it's new, under a free id.
+  const inUse = new Set([...baseline.map((b) => b.id), ...rules.map((r) => r.id)]);
+  rules.forEach((r, i) => {
+    if (ids[i]) return;
+    if (!taken.has(r.id)) return give(i, r.id);
+    let n = 2;
+    while (inUse.has(`${rootId(r.id)}~${n}`) || taken.has(`${rootId(r.id)}~${n}`)) n++;
+    give(i, `${rootId(r.id)}~${n}`);
+  });
+  return rules.map((r, i) => (ids[i] === r.id ? r : { ...r, id: ids[i]! }));
 }
 
 /**
@@ -477,61 +494,48 @@ export function joinBases(configs: ConfigMap): FlatSettings {
   };
 }
 
+/** A base name no file can have, for merges not tied to one base. */
+const COMBINE = "\u0000combine";
+
 /**
- * Both configs in one. Nothing is deleted: every rule and filter from either
- * side is kept. A rule set up separately on two devices (same condition and
- * colour) is kept once. Where both hold the same rule in different versions:
- * - with `before` (what both started from), the side that didn't change it
- *   gives way, and if both changed it, both versions are kept, the other one
- *   as a "(sync conflict copy)";
- * - without it there's no telling which is newer, so `preferred` wins.
+ * Both configs in one. With `before` (what both started from) it's the same
+ * three-way merge as everywhere else: the side that changed something wins,
+ * a rule changed on both sides is kept twice (the file's as a "(sync conflict
+ * copy)"), and filters and read-only follow whichever side changed them. Only
+ * deletions made on `other`'s side count: a rule the file lacks may simply not
+ * have reached the device that wrote it. Without it there's no telling which is newer: nothing is deleted,
+ * `preferred` wins where both hold a rule, and a rule set up separately on
+ * both (same condition and colour) is kept once.
  */
+
 export function combineConfigs(
   preferred: BaseConfig | undefined,
   other: BaseConfig | undefined,
   before?: BaseConfig
 ): BaseConfig | undefined {
   if (!preferred || !other) return preferred ?? other;
-  const look = (r: StoredRule) => ruleContent({ ...r, name: undefined, enabled: true });
-  const looks = new Set(preferred.formatRules?.map(look));
-  const mineList = preferred.formatRules ?? [];
-  const beforeList = before?.formatRules ?? [];
-  // The same rule: same id, or else the only one with the same root (ids can
-  // differ in their ~N suffix from place to place). By root only when `other`
-  // also has just one rule with that root, so siblings aren't paired wrongly.
-  const otherRoots = new Map<string, number>();
-  for (const r of other.formatRules ?? []) otherRoots.set(rootId(r.id), (otherRoots.get(rootId(r.id)) ?? 0) + 1);
-  const find = (list: StoredRule[], id: string): StoredRule | undefined =>
-    list.find((x) => x.id === id) ??
-    (otherRoots.get(rootId(id)) === 1
-      ? ((same) => (same.length === 1 ? same[0] : undefined))(list.filter((x) => rootId(x.id) === rootId(id)))
-      : undefined);
-  const rules = [...mineList];
-  const matched = new Set<StoredRule>();
-  for (const r of other.formatRules ?? []) {
-    const own = find(mineList.filter((x) => !matched.has(x)), r.id);
-    if (!own) {
-      const sameRoot = mineList.some((x) => rootId(x.id) === rootId(r.id));
-      if ((before || !sameRoot) && !looks.has(look(r))) rules.push(r);
-      continue;
-    }
-    matched.add(own);
-    const content = ruleContent(r);
-    const old = find(beforeList, r.id);
-    const was = old && ruleContent(old);
-    if (!before || content === ruleContent(own) || content === was) continue;
-    if (ruleContent(own) === was) {
-      rules[rules.indexOf(own)] = r; // changed only there
-    } else {
-      const copy = otherDeviceCopy(r); // changed on both sides
-      if (!rules.some((x) => rootId(x.id) === copy.id || ruleContent(x) === content)) rules.push(copy);
-    }
+  // With a baseline it's an ordinary three-way merge, deletions, filters and
+  // read-only included; `preferred` is the file, `other` what's here.
+  if (before) {
+    // A rule the file lacks may simply not have reached the device that wrote
+    // it before it switched, so it's read as still there, unchanged: only
+    // deletions made here count.
+    const fileRules = preferred.formatRules ?? [];
+    const missing = (before.formatRules ?? []).filter(
+      (b) => !fileRules.some((r) => r.id === b.id || ruleContent(r) === ruleContent(b))
+    );
+    const file = missing.length ? { ...preferred, formatRules: [...fileRules, ...missing] } : preferred;
+    return mergeConfig(COMBINE, before, other, file);
   }
+  // Without one there's no telling which is newer: ours (`preferred`) wins
+  // where both have a rule, and the other side's own rules are added.
+  const look = (r: StoredRule) => ruleContent({ ...r, name: undefined, enabled: true });
+  const mineList = preferred.formatRules ?? [];
+  const looks = new Set(mineList.map(look));
+  const roots = new Set(mineList.map((r) => rootId(r.id)));
+  const rules = [...mineList, ...(other.formatRules ?? []).filter((r) => !roots.has(rootId(r.id)) && !looks.has(look(r)))];
   const filters = new Set(preferred.disabledFilters?.map(filterKey));
-  // Two identical rules in one base do nothing the first doesn't.
-  const seen = new Set<string>();
-  const unique = rules.filter((r) => !seen.has(ruleContent(r)) && !!seen.add(ruleContent(r)));
-  return makeConfig(!!preferred.readOnly || !!other.readOnly, unique, [
+  return makeConfig(!!preferred.readOnly || !!other.readOnly, rules, [
     ...(preferred.disabledFilters ?? []),
     ...(other.disabledFilters ?? []).filter((f) => !filters.has(filterKey(f))),
   ]);

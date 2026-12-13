@@ -2,6 +2,9 @@
 
 All notable user-facing changes to Bases Toolbox, newest first.
 
+## 0.1.80
+- **Following another device's storage switch now merges properly.** A rule you deleted, a filter you switched back on, or read-only you turned off on this device is no longer undone by the other device's copy, and a rule missing from that copy is kept. A rule deleted on one device no longer comes back when the other device added a rule ahead of it. If another device clears a base's settings after moving them elsewhere, your unsaved changes to that base are kept.
+
 ## 0.1.79
 - **Sync merges handle a base that holds two versions of the same rule.** A rule deleted on one device no longer comes back when the base also has a sibling version of it, two separate additions are no longer labelled as a conflict, and a settings file with two rules sharing an id keeps both instead of doubling this device's version.
 

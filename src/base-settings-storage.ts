@@ -691,6 +691,10 @@ export class BaseSettingsStorage {
     // Nothing to compare against (or the file held nothing): every rule from
     // both is kept, ours winning where both have the same one, as before.
     if (!before) return combineConfigs(mine, theirs);
+    // The file's settings gone altogether is more often another device
+    // clearing them after moving elsewhere than deleting every one, so ours
+    // are kept; the new place is read when the switch arrives.
+    if (!theirs && mine) return mine;
     return mergeConfig(path, before, mine, theirs);
   }
 
