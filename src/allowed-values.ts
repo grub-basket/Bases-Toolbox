@@ -184,11 +184,29 @@ function showPicker(
   const rect = anchor.getBoundingClientRect();
   menuEl = activeDocument.body.createDiv({ cls: "bases-toolbox-picker" });
   menuEl.setCssStyles({ left: `${rect.left}px`, top: `${rect.bottom + 2}px` });
+  const textCell = anchor
+    .closest('.bases-metadata-value[data-property-type="text"]')
+    ?.closest<HTMLElement>(".bases-td");
   for (const value of values) {
     const item = menuEl.createDiv({ cls: "bases-toolbox-picker-item", text: value });
     // mousedown fires before the input's blur, so the pick isn't lost
     item.addEventListener("mousedown", (e) => {
       e.preventDefault();
+      if (textCell) {
+        dismissMenu();
+        const row = textCell.closest(".bases-tr");
+        const key = textCell.dataset.property;
+        if (
+          !row || !anchor.isConnected || !textCell.contains(anchor) ||
+          !anchor.isContentEditable || anchor.ownerDocument.activeElement !== anchor ||
+          (key !== undefined && key.replace(/^note\./, "") !== property) ||
+          fileForBaseRow(plugin.app, row) !== file
+        ) return;
+        // Let Bases commit the pick on blur before a refresh can restore stale text.
+        anchor.textContent = value;
+        anchor.blur();
+        return;
+      }
       void plugin.app.fileManager.processFrontMatter(file, (fm) => {
         const key = findKey(fm, property) ?? property;
         const cur = fm[key];
