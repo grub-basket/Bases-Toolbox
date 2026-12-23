@@ -84,7 +84,7 @@ class RollupModal extends Modal {
         this.sourcePropEl = t.inputEl;
         attachPropertySuggest(this.plugin, t.inputEl);
       });
-    this.sourceSetting.settingEl.setCssStyles({ display: "none" });
+    this.sourceSetting.settingEl.hide();
 
     new Setting(contentEl)
       .setName("Write into property")

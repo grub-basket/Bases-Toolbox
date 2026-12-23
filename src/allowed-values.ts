@@ -1,9 +1,9 @@
-import { Modal, Notice, Setting, TFile, parseYaml, setIcon } from "obsidian";
+import { App, Modal, Notice, Setting, TFile, parseYaml, setIcon } from "obsidian";
 import type BasesToolboxPlugin from "./main";
 import { baseFileForCell } from "./base-detect";
-import { fileForBaseRow } from "./base-row";
+import { fileForBaseRow, fileForPropertiesPanel } from "./base-row";
 import { openFindReplaceView } from "./find-replace-view";
-import { PropertyUsage, findKey, valueToDisplay } from "./scan";
+import { EMPTY_DISPLAY, PropertyUsage, findKey, getPropertyType, valueToDisplay } from "./scan";
 
 /**
  * Pinned allowed values per property: a value picker appears when editing a
@@ -134,7 +134,7 @@ function resolveEditor(
     // editing the property NAME/key (the key input is its own field).
     if (el.closest(".metadata-property-key")) return null;
     const key = prop.getAttribute("data-property-key");
-    const file = plugin.app.workspace.getActiveFile();
+    const file = fileForPropertiesPanel(plugin.app, prop);
     return key && file ? { file, property: key } : null;
   }
   return null; // Bases cells are resolved async in showPickerForBasesCell
@@ -173,6 +173,92 @@ async function resolveBasesCellSync(
   }
 }
 
+/** Leaves a value editor the way Enter does: focus goes back to its table or property row. */
+function leaveEditor(editor: HTMLElement): void {
+  editor.closest<HTMLElement>(".bases-table-container, .metadata-property")?.focus({ preventScroll: true });
+  if (editor.ownerDocument.activeElement === editor) editor.blur();
+}
+
+/**
+ * Puts a pick into the open editor and leaves it, so Obsidian saves it exactly
+ * like a typed value (right type, added to a list, undoable in the table).
+ * An empty `value` clears a text or number, and adds nothing to a list.
+ * False when this editor can't take the value as text; nothing is changed then.
+ */
+function commitInEditor(editor: HTMLElement, value: string): boolean {
+  if (editor.instanceOf(HTMLInputElement)) {
+    if (editor.type !== "number") return false;
+    const typed = editor.value;
+    editor.value = value;
+    if (value && !editor.value) {
+      editor.value = typed; // not a number: the input refuses it
+      return false;
+    }
+  } else if (editor.matches(".metadata-input-longtext, .multi-select-input")) {
+    editor.textContent = value;
+  } else return false;
+  leaveEditor(editor);
+  return true;
+}
+
+/** `value` as the property's type, when it reads as one. */
+function typedValue(type: string | null, cur: unknown, value: string): unknown {
+  if (!value) return null;
+  if ((type === "checkbox" || typeof cur === "boolean") && (value === "true" || value === "false")) return value === "true";
+  if ((type === "number" || typeof cur === "number") && value.trim() && Number.isFinite(Number(value))) return Number(value);
+  return value;
+}
+
+/**
+ * Whether the note's list already holds `value` (Obsidian's list editor would
+ * add it twice). A lone value counts: Obsidian shows it as a list of one.
+ */
+function listHas(app: App, file: TFile, property: string, value: string): boolean {
+  const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+  const cur: unknown = fm && fm[findKey(fm, property) ?? property];
+  if (cur === null || cur === undefined) return false;
+  return (Array.isArray(cur) ? cur : [cur]).some((x) => valueToDisplay(x) === value);
+}
+
+/**
+ * Saves a pick. An open editor writes its own text back when it loses focus,
+ * which includes the table redrawing after the note changes. Writing to the
+ * note behind its back therefore gets undone, so the pick goes through the
+ * editor, or the editor is left before the note is written.
+ */
+function pickValue(
+  plugin: BasesToolboxPlugin,
+  anchor: HTMLElement,
+  file: TFile,
+  property: string,
+  picked: string
+): void {
+  const { app } = plugin;
+  const value = picked === EMPTY_DISPLAY ? "" : picked;
+  const host = anchor.closest<HTMLElement>(".bases-td, .metadata-property");
+  const active = anchor.ownerDocument.activeElement;
+  const editor = host && active?.instanceOf(HTMLElement) && host.contains(active) ? active : null;
+  // Tables reuse row elements while scrolling: only use an editor still on this note.
+  const row = host?.closest(".bases-tr");
+  if (editor && (!row || fileForBaseRow(app, row) === file)) {
+    const listed = editor.matches(".multi-select-input") && listHas(app, file, property, value);
+    // A number or checkbox property that holds text gets a text editor, which would save the pick as text.
+    const wrongEditor =
+      editor.matches(".metadata-input-longtext") &&
+      typeof typedValue(getPropertyType(app, property), undefined, value || "x") !== "string";
+    if (!wrongEditor && commitInEditor(editor, listed ? "" : value)) return;
+    leaveEditor(editor);
+  }
+  void app.fileManager.processFrontMatter(file, (fm) => {
+    const key = findKey(fm, property) ?? property;
+    const cur = fm[key];
+    if (Array.isArray(cur)) {
+      if (value && !cur.some((x) => valueToDisplay(x) === value)) cur.push(value);
+      fm[key] = cur;
+    } else fm[key] = typedValue(getPropertyType(app, property), cur, value);
+  });
+}
+
 function showPicker(
   plugin: BasesToolboxPlugin,
   anchor: HTMLElement,
@@ -189,14 +275,7 @@ function showPicker(
     // mousedown fires before the input's blur, so the pick isn't lost
     item.addEventListener("mousedown", (e) => {
       e.preventDefault();
-      void plugin.app.fileManager.processFrontMatter(file, (fm) => {
-        const key = findKey(fm, property) ?? property;
-        const cur = fm[key];
-        if (Array.isArray(cur)) {
-          if (!cur.some((x) => valueToDisplay(x) === value)) cur.push(value);
-          fm[key] = cur;
-        } else fm[key] = value;
-      });
+      pickValue(plugin, anchor, file, property, value);
       dismissMenu();
     });
   }

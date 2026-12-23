@@ -180,3 +180,20 @@ export function fileForBaseRow(app: App, row: Element): TFile | null {
 export function baseFileForRow(app: App, row: Element): TFile | null {
   return findRowInViews(app, row)?.base ?? null;
 }
+
+/**
+ * The note a Properties panel edits, for an element inside it. The active note
+ * is only a guess: a panel in a hover popover belongs to the previewed note,
+ * and no guess is made there.
+ */
+export function fileForPropertiesPanel(app: App, el: Element): TFile | null {
+  const panel = el.closest(".metadata-container");
+  let found: TFile | null = null;
+  if (panel) {
+    forEachComponent(app, (node) => {
+      const editor = node.metadataEditor as { containerEl?: unknown } | undefined;
+      if (editor?.containerEl === panel && node.file instanceof TFile) found = node.file;
+    });
+  }
+  return found ?? (el.closest(".hover-popover") ? null : app.workspace.getActiveFile());
+}

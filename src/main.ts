@@ -1958,7 +1958,7 @@ class BasesToolboxSettingTab extends PluginSettingTab {
     colorEl.createEl("option", { value: CUSTOM_COLOR, text: colorLabel(CUSTOM_COLOR) });
     const customEl = row.createEl("input", { type: "color", cls: "bases-toolbox-color-input" });
     customEl.value = DEFAULT_CUSTOM_HEX;
-    customEl.setCssStyles({ display: "none" });
+    customEl.hide();
     colorEl.addEventListener("change", () =>
       customEl.setCssStyles({ display: colorEl.value === CUSTOM_COLOR ? "" : "none" })
     );

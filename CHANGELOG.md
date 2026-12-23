@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Bases Toolbox, newest first.
 
+## 0.1.82
+- **A pinned value you pick from the list is now saved.** Picking a value for a text or number property in a Bases table changed the cell, but the note kept its old value. In a note's Properties panel, the pick was undone as soon as you clicked elsewhere. Picks now go through Obsidian's own editor, so they're saved like typed values: numbers stay numbers, checkboxes stay checkboxes, half-typed text is replaced, and Cmd/Ctrl+Z in the table undoes text, number and list picks. Reported in [issue #5](https://github.com/grub-basket/Bases-Toolbox/issues/5) by @k-motohashi51, who found the cause and the approach used here.
+- **Picks and Zoom go to the note you're looking at.** In a hover preview or a pinned Properties sidebar, some picks and the Zoom command used the active note instead. Picking a value a list already has no longer adds it twice, and "(empty)" clears the property instead of writing the word.
+- **Quitting no longer shows "Saving..." when Bases Toolbox has nothing to save.** Obsidian still waits when a base's settings aren't written yet or are being moved to another place. Reported in [issue #7](https://github.com/grub-basket/Bases-Toolbox/issues/7) by @jiangaq.
+
 ## 0.1.81
 - **An out-of-date copy from another device no longer undoes your changes.** Each color rule now keeps a count of its edits. An older version written back by another device never replaces your newer one; if it differs, it's kept beside yours as a `(sync conflict copy)`. Changing a rule back on purpose is a new edit and still syncs.
 

@@ -1,7 +1,7 @@
 import { Modal, Notice, Setting, TFile, parseYaml } from "obsidian";
 import type BasesToolboxPlugin from "./main";
 import { baseFileForCell } from "./base-detect";
-import { fileForBaseRow } from "./base-row";
+import { fileForBaseRow, fileForPropertiesPanel } from "./base-row";
 import { parseReplacement } from "./find-replace";
 import { findKey, getPropertyType } from "./scan";
 
@@ -101,7 +101,7 @@ async function resolveTarget(plugin: BasesToolboxPlugin): Promise<ResolvedCell |
   if (td) return resolveBasesCell(plugin, td);
   const prop = el.closest<HTMLElement>(".metadata-property");
   const key = prop?.getAttribute("data-property-key");
-  const file = plugin.app.workspace.getActiveFile();
+  const file = prop && fileForPropertiesPanel(plugin.app, prop);
   if (key && file) return { file, key };
   return null;
 }

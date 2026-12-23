@@ -132,6 +132,8 @@ export class BaseSettingsStorage {
   loaded = false;
   private moving = false;
   private queue: Promise<unknown> = Promise.resolve();
+  /** Pieces of storage work queued or running. */
+  private working = 0;
   private flushTimer: number | null = null;
   private reloadTimer: number | null = null;
   private toReload = new Set<string>();
@@ -605,9 +607,21 @@ export class BaseSettingsStorage {
 
   /** Runs storage work one piece at a time, so reads and writes never cross. */
   private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    this.working++;
     const run = this.queue.then(work);
-    this.queue = run.catch((e) => console.error("[Bases Toolbox] Base settings storage failed.", e));
+    this.queue = run
+      .catch((e) => console.error("[Bases Toolbox] Base settings storage failed.", e))
+      .then(() => this.working--);
     return run;
+  }
+
+  /**
+   * Whether quitting now has to wait. Includes work under way in every mode:
+   * a move out of plugin data still counts as "plugin" until it finishes.
+   */
+  private busyOrUnsaved(): boolean {
+    if (this.working || this.flushTimer !== null) return true;
+    return this.loaded && this.mode !== "plugin" && this.dirtyPaths(splitByBase(this.flat())).length > 0;
   }
 
   private async flushNow(restoreShared = false): Promise<void> {
@@ -718,7 +732,12 @@ export class BaseSettingsStorage {
     this.plugin.registerEvent(vault.on("create", (f) => this.fileChanged(f)));
     this.plugin.registerEvent(vault.on("delete", (f) => this.fileRemoved(f.path)));
     this.plugin.registerEvent(vault.on("rename", (f, old) => this.fileRenamed(f, old)));
-    this.plugin.registerEvent(workspace.on("quit", (tasks) => tasks.add(() => this.flush())));
+    this.plugin.registerEvent(
+      workspace.on("quit", (tasks) => {
+        // Obsidian shows "Saving..." for any task, even one with nothing to do.
+        if (this.busyOrUnsaved()) tasks.add(() => this.flush());
+      })
+    );
     this.plugin.register(() => {
       if (this.reloadTimer !== null) window.clearTimeout(this.reloadTimer);
       if (this.flushTimer !== null) void this.flush();
